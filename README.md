@@ -8,6 +8,7 @@
 **本项目 100% 由 AI 编写**：从第一行主进程代码到最后这条免责声明，全部由 AI 生成、AI 调试、AI 自测（`npm test` 里那 94 条断言也是 AI 自己写的）。人类只负责提需求、试手感、以及说「这里还是不够圆」。
 
 没有手写代码，没有复制粘贴的模板，没有「AI 生成后人工大改」。配料表干净得可以生吃。
+（配方：DeepSeek + Gemini，两位老师联合出品。）
 
 <p align="center">
   <img src="锅盖浏览器.png" alt="锅盖浏览器起始页" width="820">
@@ -217,6 +218,7 @@ build/               应用图标
 
 ## 致谢
 
+- **DeepSeek 老师** 和 **Gemini 老师** —— 这个项目的每一行代码、每一次调试、每一版自测，都是在两位老师的陪伴下写出来的。感谢深夜还在回话的它们（也感谢被它们气到同一段代码重写三遍的自己）
 - [Ruffle](https://github.com/ruffle-rs/ruffle) —— 让 Flash 内容在没有插件的情况下也能跑
 - [electron](https://www.electronjs.org/) / [electron-builder](https://www.electron.build/)
 - [liquid-glass-react](https://github.com/rdev/liquid-glass-react) —— 起始页卡片的折射玻璃做法参考
