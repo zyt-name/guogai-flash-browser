@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>polyfill test</title></head>
+<body style="font-family:sans-serif;padding:20px">
+<h2>动态插入 embed 测试</h2>
+<div id="box"></div>
+<script>
+setTimeout(function () {
+  var e = document.createElement('embed');
+  e.setAttribute('src', 'hello.swf');
+  e.setAttribute('type', 'application/x-shockwave-flash');
+  e.setAttribute('width', '550');
+  e.setAttribute('height', '400');
+  e.id = 'testplayer1';
+  document.getElementById('box').appendChild(e);
+}, 800);
+</script>
+</body></html>

@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Flash 引擎自检</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px 24px 48px;
+      font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+      background: #f8f9fa;
+      color: #202124;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; }
+    h1 { font-size: 22px; font-weight: 600; margin: 0 0 6px; }
+    p.lead { margin: 0 0 22px; font-size: 13.5px; color: #5f6368; line-height: 1.8; }
+    .stage {
+      background: #fff;
+      border: 1px solid #dadce0;
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      justify-content: center;
+      min-height: 430px;
+      align-items: center;
+    }
+    .diag {
+      margin-top: 18px;
+      padding: 14px 16px;
+      background: #fff;
+      border: 1px solid #dadce0;
+      border-radius: 10px;
+      font-size: 12.5px;
+      line-height: 1.9;
+      color: #3c4043;
+    }
+    .diag b { color: #202124; }
+    .ok { color: #188038; font-weight: 600; }
+    .bad { color: #d93025; font-weight: 600; }
+    code { background: #f1f3f4; padding: 1px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Flash 引擎自检</h1>
+    <p class="lead">
+      下方区域加载了一个 550×400 的 SWF 文件（<code>hello.swf</code>），由浏览器内置的
+      Flash 引擎负责解析和绘制。看到这块红色画面，说明 Flash 内容确实被加载并渲染了。
+    </p>
+
+    <div class="stage" id="stage">
+      <object id="flashObj" type="application/x-shockwave-flash" data="hello.swf" width="550" height="400">
+        <param name="movie" value="hello.swf" />
+        <param name="quality" value="high" />
+        <param name="allowScriptAccess" value="always" />
+        <param name="wmode" value="opaque" />
+        <span>正在加载 Flash 内容…</span>
+      </object>
+    </div>
+
+    <div class="diag" id="diag">正在检测…</div>
+  </div>
+
+  <script>
+    (function () {
+      var obj = document.getElementById('flashObj');
+      var waits = 0;
+
+      function pluginInfo() {
+        try {
+          var p = navigator.plugins && (navigator.plugins['Shockwave Flash'] || null);
+          if (!p) return null;
+          return { name: p.name, filename: p.filename, description: p.description };
+        } catch (e) {
+          return null;
+        }
+      }
+
+      function describe() {
+        waits += 1;
+        var plugin = pluginInfo();
+        var player = document.querySelector('ruffle-player, ruffle-object, ruffle-embed');
+        var canvas = player && player.shadowRoot ? player.shadowRoot.querySelector('canvas') : null;
+        var rect = obj ? obj.getBoundingClientRect() : null;
+        var engine = plugin ? 'flash' : (player ? 'ruffle' : 'none');
+
+        var html = '';
+        html += '引擎：' + (engine === 'flash'
+          ? '<span class="ok">内置 Flash 插件</span>（' + plugin.description + '）'
+          : (engine === 'ruffle'
+            ? '<span class="ok">Ruffle 引擎</span>'
+            : '<span class="bad">未检测到</span>')) + '<br />';
+        html += 'Flash 元素：' + (obj ? '<b>object</b>（550×400）' : '未找到') + '<br />';
+        html += '实际尺寸：' + (rect ? Math.round(rect.width) + '×' + Math.round(rect.height) : '—') + '<br />';
+        html += '渲染方式：' + (canvas
+          ? '<span class="ok">canvas ' + canvas.width + '×' + canvas.height + '</span>'
+          : (engine === 'flash' ? '<span class="ok">插件进程直接绘制</span>' : '<span class="bad">未绘制</span>'));
+        document.getElementById('diag').innerHTML = html;
+
+        window.__flashDiag = {
+          engine: engine,
+          plugin: plugin,
+          ruffle: !!player,
+          player: player ? player.tagName.toLowerCase() : null,
+          canvas: canvas ? { width: canvas.width, height: canvas.height } : null,
+          rect: rect ? { width: Math.round(rect.width), height: Math.round(rect.height) } : null
+        };
+
+        if (engine !== 'none' && (!rect || rect.width > 0)) return;
+        if (waits < 40) setTimeout(describe, 250);
+      }
+
+      describe();
+    })();
+  </script>
+</body>
+</html>

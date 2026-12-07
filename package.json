@@ -1,0 +1,20 @@
+{
+  "name": "guogai-browser",
+  "productName": "锅盖浏览器",
+  "version": "1.0.0",
+  "description": "锅盖浏览器：只输网址不搜索的极简 Chromium 浏览器，内置 Ruffle Flash 引擎、历史记录与下载/隐私安全防护",
+  "main": "src/main.js",
+  "author": "llq",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "electron . --self-test",
+    "dist": "electron-builder --win nsis portable --publish never && node scripts/archive-dist.js",
+    "archive": "node scripts/archive-dist.js"
+  },
+  "devDependencies": {
+    "electron": "11.5.0",
+    "electron-builder": "24.13.3"
+  }
+}

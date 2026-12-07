@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:;" />
+  <title>锅盖浏览器</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- 供自动化测试读取当前标签标题（视觉上不可见） -->
+    <span id="tabTitle" class="mirror" aria-hidden="true">新标签页</span>
+
+    <!-- 标签栏 -->
+    <div class="titlebar">
+      <div class="tabstrip" id="tabstrip"></div>
+      <button class="newtab-btn" id="btnNewTab" title="新建标签页 (Ctrl+T)" aria-label="新建标签页">
+        <svg viewBox="0 0 24 24"><path d="M12 5.5v13M5.5 12h13"/></svg>
+      </button>
+      <div class="titlebar-spacer"></div>
+      <div class="win-controls">
+        <button class="wc" id="wcMin" title="最小化" aria-label="最小化">
+          <svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
+        </button>
+        <button class="wc" id="wcMax" title="最大化" aria-label="最大化">
+          <svg viewBox="0 0 24 24" id="maxIcon"><rect x="5.5" y="5.5" width="13" height="13" rx="1.5"/></svg>
+        </button>
+        <button class="wc wc-close" id="wcClose" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- 工具栏 -->
+    <div class="toolbar">
+      <button class="icon-btn" id="btnBack" title="后退 (Alt+←)" disabled>
+        <svg viewBox="0 0 24 24"><path d="M14.5 5.5L8 12l6.5 6.5"/></svg>
+      </button>
+      <button class="icon-btn" id="btnForward" title="前进 (Alt+→)" disabled>
+        <svg viewBox="0 0 24 24"><path d="M9.5 5.5L16 12l-6.5 6.5"/></svg>
+      </button>
+      <button class="icon-btn" id="btnReload" title="刷新 (F5)">
+        <svg viewBox="0 0 24 24" id="reloadIcon"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5V7h-2.5"/></svg>
+      </button>
+      <button class="icon-btn" id="btnHome" title="主页">
+        <svg viewBox="0 0 24 24"><path d="M4 11l8-6.5 8 6.5"/><path d="M6.5 9.8V19h11V9.8"/></svg>
+      </button>
+
+      <div class="omnibox" id="omnibox">
+        <span class="omnibox-icon" id="securityIcon" title="安全信息">
+          <svg viewBox="0 0 24 24" id="lockIcon"><rect x="5.5" y="10" width="13" height="9.5" rx="2"/><path d="M8.5 10V8a3.5 3.5 0 0 1 7 0v2"/></svg>
+          <svg viewBox="0 0 24 24" id="globeIcon" class="hidden"><circle cx="12" cy="12" r="8.5"/><path d="M3.6 12h16.8M12 3.5c2.4 2.4 3.6 5.4 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.4-3.6-8.5S9.6 5.9 12 3.5z"/></svg>
+        </span>
+        <input id="addressInput" type="text" spellcheck="false" autocomplete="off"
+               placeholder="输入网址或搜索内容（必应）" />
+        <button class="zoom-chip hidden" id="zoomChip" title="页面缩放，点击恢复 100%（Ctrl+0）">100%</button>
+      </div>
+
+      <button class="icon-btn speed-btn" id="btnSpeed" title="变速齿轮（实验功能）">
+        <svg viewBox="0 0 24 24"><path d="M4.6 16.9a8.3 8.3 0 1 1 14.8 0"/><path d="M12 13.1l3.7-3.7"/><circle cx="12" cy="13.6" r="1.4"/></svg>
+        <span class="speed-badge hidden" id="speedBadge">1×</span>
+      </button>
+
+      <button class="icon-btn" id="btnHistory" title="历史记录 (Ctrl+H)">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3.2 2"/></svg>
+      </button>
+      <button class="icon-btn" id="btnClear" title="清除历史记录">
+        <svg viewBox="0 0 24 24"><path d="M4.5 7h15"/><path d="M9.5 7V5.2h5V7"/><path d="M6.6 7l1 12.3h8.8L17.4 7"/></svg>
+      </button>
+      <button class="icon-btn" id="btnSettings" title="设置 (Ctrl+,)">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.1 14.9a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5v.2a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3.8a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H10a1.6 1.6 0 0 0 1-1.5V3.8a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1h.2a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/></svg>
+      </button>
+
+      <!-- 变速齿轮：和设置里的下拉是同一个开关，这里给个随手可点的入口 -->
+      <div class="speed-menu hidden" id="speedMenu">
+        <div class="speed-menu-head">变速齿轮</div>
+        <div class="speed-menu-list" id="speedMenuList">
+          <button data-speed="0.5">0.5×</button>
+          <button data-speed="1">1×</button>
+          <button data-speed="1.5">1.5×</button>
+          <button data-speed="2">2×</button>
+          <button data-speed="3">3×</button>
+          <button data-speed="5">5×</button>
+          <button data-speed="10">10×</button>
+        </div>
+        <div class="speed-menu-warn">部分游戏把变速当外挂，可能封号；真 Flash 页游不受影响</div>
+      </div>
+    </div>
+
+    <div class="progress" id="progress"><div class="progress-bar"></div></div>
+
+    <!-- 保存密码提示条 -->
+    <div class="pwd-bar hidden" id="pwdBar">
+      <span class="pwd-bar-text">保存 <b id="pwdBarHost">该网站</b> 的密码？</span>
+      <span class="pwd-bar-user" id="pwdBarUser"></span>
+      <button class="btn btn-small" id="pwdBarSave">保存</button>
+      <button class="pwd-bar-no" id="pwdBarNo">不用</button>
+    </div>
+
+    <!-- 内容区 -->
+    <div class="content">
+      <div class="views" id="views"></div>
+
+      <div class="start-page" id="startPage">
+        <!-- 粒子力场：成百上千颗彩点被光标推开、拉成胶囊，纯 canvas，不挡点击 -->
+        <canvas class="start-fx" id="startFx" aria-hidden="true"></canvas>
+        <div class="start-inner">
+          <div class="brand">
+            <div class="brand-logo">
+              <img src="logo.png" alt="锅盖浏览器" />
+            </div>
+            <h1>锅盖浏览器</h1>
+          </div>
+
+          <form class="start-form" id="startForm" autocomplete="off">
+            <input id="startInput" type="text" spellcheck="false"
+                   placeholder="请输入文本" />
+          </form>
+
+          <!-- 快捷方式：只放手动添加的卡片，最后固定一个「+」（默认只有它） -->
+          <div class="quicklinks" id="quickLinks"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 历史记录面板 -->
+    <div class="history-panel hidden" id="historyPanel">
+      <div class="hp-head">
+        <span class="hp-title">历史记录</span>
+        <span class="hp-count" id="hpCount"></span>
+        <button class="hp-clear" id="hpClear">清除全部</button>
+        <button class="hp-close" id="hpClose" title="关闭">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div class="hp-search">
+        <input id="hpSearch" type="text" placeholder="在历史记录中筛选" spellcheck="false" />
+      </div>
+      <div class="hp-list" id="hpList"></div>
+      <div class="hp-foot" id="hpFoot">按 Ctrl+H 可随时打开历史记录</div>
+    </div>
+
+    <!-- 设置面板 -->
+    <div class="settings-panel hidden" id="settingsPanel">
+      <div class="sp-head">
+        <span class="sp-title">设置</span>
+        <span class="sp-sub">所有选项只影响本机</span>
+        <button class="hp-close" id="spClose" title="关闭 (Esc)">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div class="sp-body">
+        <section class="sp-section">
+          <div class="sp-section-head">外观</div>
+
+          <div class="sp-row">
+            <div class="sp-text">
+              <div class="sp-label">主题</div>
+            </div>
+            <div class="sp-seg" id="setTheme" role="group" aria-label="主题">
+              <button type="button" class="sp-seg-btn" data-theme="light">白色</button>
+              <button type="button" class="sp-seg-btn" data-theme="dark">黑色</button>
+              <button type="button" class="sp-seg-btn" data-theme="system">跟随系统</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="sp-section">
+          <div class="sp-section-head">起始页</div>
+
+          <div class="sp-row">
+            <div class="sp-text">
+              <div class="sp-label">显示快捷方式</div>
+            </div>
+            <label class="switch" title="显示快捷方式">
+              <input type="checkbox" id="setQuicklinks" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="sp-row">
+            <div class="sp-text">
+              <div class="sp-label">粒子效果</div>
+            </div>
+            <div class="sp-seg" id="setStartFx" role="group" aria-label="粒子效果">
+              <button type="button" class="sp-seg-btn" data-fx="field">力场胶囊</button>
+              <button type="button" class="sp-seg-btn" data-fx="links">点线网络</button>
+              <button type="button" class="sp-seg-btn" data-fx="none">无</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="sp-section">
+          <div class="sp-section-head">安全防护</div>
+
+          <div class="sp-row">
+            <div class="sp-text">
+              <div class="sp-label">下载功能</div>
+              <div class="sp-desc">关闭时任何文件都无法保存到电脑，病毒、木马不会被悄悄下载。默认关闭。</div>
+            </div>
+            <label class="switch" title="下载功能开关">
+              <input type="checkbox" id="setDownloads" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="sp-row">
+            <div class="sp-text">
+              <div class="sp-label">禁止网页打开本机文件</div>
+              <div class="sp-desc">网页无法通过链接跳到 file:// 路径或网络共享，只允许打开浏览器自带的页面。</div>
+            </div>
+            <label class="switch" title="本机文件访问">
+              <input type="checkbox" id="setBlockLocalFile" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="sp-row">
+            <div class="sp-text">
+              <div class="sp-label">信任证书有问题的网站</div>
+              <div class="sp-desc">页游站常用过期或自签证书，关闭后这些站点会直接打不开。开启时仍会先提示，你点「继续前往」才放行；关闭则该站点一律拦截。</div>
+            </div>
+            <label class="switch" title="证书信任">
+              <input type="checkbox" id="setTrustCerts" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="sp-row">
+            <div class="sp-text">
+              <div class="sp-label">退出时自动清除缓存</div>
+              <div class="sp-desc">关闭浏览器时自动清空网页缓存，减少磁盘上的访问痕迹。</div>
+            </div>
+            <label class="switch" title="退出时清除缓存">
+              <input type="checkbox" id="setClearOnExit" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="sp-enforced">
+            <div class="sp-enf">
+              <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+              可执行文件（exe / msi / bat / ps1 / dll 等）一律拦截，即使开启下载
+            </div>
+            <div class="sp-enf">
+              <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+              危险协议（ms-msdt:、search-ms:、smb: 等）跳转一律拦截
+            </div>
+            <div class="sp-enf">
+              <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+              摄像头、麦克风、定位、通知、打开外部程序的请求一律拒绝
+            </div>
+            <div class="sp-enf">
+              <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+              网页在独立进程中运行，无法读写系统、无法调用命令行
+            </div>
+            <div class="sp-enf">
+              <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+              证书不受信任的加密连接直接断开，防止被中间人劫持
+            </div>
+          </div>
+        </section>
+
+        <section class="sp-section">
+          <div class="sp-section-head">缓存与数据</div>
+
+          <div class="sp-row sp-row-action">
+            <div class="sp-text">
+              <div class="sp-label">网页缓存</div>
+              <div class="sp-desc" id="cacheDesc">正在计算占用…</div>
+            </div>
+            <button class="btn btn-small" id="btnClearCache">清除缓存</button>
+          </div>
+
+          <div class="sp-row sp-row-action">
+            <div class="sp-text">
+              <div class="sp-label">Cookie 与网站数据</div>
+              <div class="sp-desc">清除后已登录的网站需要重新登录。</div>
+            </div>
+            <button class="btn btn-small" id="btnClearSites">清除</button>
+          </div>
+
+          <div class="sp-row sp-row-action">
+            <div class="sp-text">
+              <div class="sp-label">浏览历史</div>
+              <div class="sp-desc" id="settingsHistoryDesc">访问记录保存在本机，可随时清除。</div>
+            </div>
+            <button class="btn btn-small" id="btnClearHistory2">清除</button>
+          </div>
+        </section>
+
+        <section class="sp-section">
+          <div class="sp-section-head">变速（实验功能）</div>
+
+          <div class="sp-row">
+            <div class="sp-text">
+              <div class="sp-label">网页速度</div>
+              <div class="sp-desc">缩放页面的 JS 计时器，让 HTML5 小游戏的动画/倒计时变快或变慢。真 Flash 插件游戏的主循环在插件进程里跑，改不到它，所以那类页游加速无效。</div>
+            </div>
+            <select class="sp-select" id="speedSelect">
+              <option value="0.5">0.5×</option>
+              <option value="1">1×（正常）</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2×</option>
+              <option value="3">3×</option>
+              <option value="5">5×</option>
+              <option value="10">10×</option>
+            </select>
+          </div>
+
+          <div class="sp-warn">
+            很多游戏把「变速」判定为作弊，开启后可能被反作弊检测、甚至封号。只在你确认安全的单机游戏里用；改完刷新页面才完全生效。
+          </div>
+        </section>
+
+        <section class="sp-section">
+          <div class="sp-section-head">已保存的密码</div>
+
+          <div class="sp-row">
+            <div class="sp-text">
+              <div class="sp-label">密码保险库</div>
+              <div class="sp-desc">用 AES-256-GCM 加密后保存在本机，列表里只显示账号，点眼睛图标才解密出密码。密钥同样在本机，能防「文件被拷走看到明文」，但挡不住能读你整个用户目录的程序。</div>
+            </div>
+          </div>
+
+          <div class="pwd-list" id="pwdList"></div>
+        </section>
+
+        <section class="sp-section">
+          <div class="sp-section-head">关于</div>
+          <dl class="sp-about">
+            <dt>Flash 引擎</dt>
+            <dd id="aboutEngine">—</dd>
+            <dt>内核版本</dt>
+            <dd id="aboutCore">—</dd>
+            <dt>已拦截</dt>
+            <dd id="aboutBlocked">—</dd>
+            <dt>数据目录</dt>
+            <dd id="aboutData" class="sp-path">
+              <span id="aboutDataPath">—</span><span id="aboutDataMode" class="sp-badge hidden">随 exe 走</span>
+              <button class="sp-open" id="btnOpenData">打开文件夹</button>
+            </dd>
+          </dl>
+        </section>
+      </div>
+    </div>
+
+    <!-- 清除确认 -->
+    <div class="modal-mask hidden" id="modalMask">
+      <div class="modal">
+        <h3 id="modalTitle">清除全部历史记录？</h3>
+        <p id="modalDesc">将删除本机保存的所有访问记录，此操作无法撤销。</p>
+        <div class="modal-actions">
+          <button class="btn" id="modalCancel">取消</button>
+          <button class="btn btn-danger" id="modalConfirm">清除</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 添加快捷方式 -->
+    <div class="modal-mask hidden" id="qkMask">
+      <div class="modal">
+        <h3>添加快捷方式</h3>
+        <label class="qk-field"><span>名称</span><input id="qkName" type="text" maxlength="12" placeholder="例如：卡布西游" /></label>
+        <label class="qk-field"><span>网址</span><input id="qkUrl" type="text" placeholder="例如：www.4399.com/flash/48399.htm" /></label>
+        <p class="qk-hint" id="qkHint"></p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="qkCancel">取消</button>
+          <button class="btn" id="qkConfirm">添加</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 轻提示 -->
+    <div class="toast hidden" id="toast"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

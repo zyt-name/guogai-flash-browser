@@ -1,0 +1,60 @@
+appId: com.llq.guogai
+productName: 锅盖浏览器
+copyright: Copyright © 2026 llq
+
+directories:
+  output: dist
+  buildResources: build
+
+# 使用本地已下载的 Electron 11，避免联网重复下载
+electronDist: node_modules/electron/dist
+electronVersion: 11.5.0
+
+asar: true
+compression: normal
+
+files:
+  - src/**/*
+  - package.json
+  - "!**/*.map"
+  - "!**/node_modules/**/*"
+
+extraResources:
+  - from: resources/flash
+    to: flash
+  - from: resources/ruffle
+    to: ruffle
+  - from: demo
+    to: demo
+  - from: build/icon.png
+    to: icon.png
+
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  legalTrademarks: ""
+  requestedExecutionLevel: asInvoker
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 锅盖浏览器
+  uninstallDisplayName: 锅盖浏览器
+  installerLanguages:
+    - zh_CN
+  language: "2052"
+  artifactName: 锅盖浏览器-安装版-${version}.${ext}
+  deleteAppDataOnUninstall: false
+
+portable:
+  artifactName: 锅盖浏览器-便携版-${version}.${ext}
+  requestExecutionLevel: user
