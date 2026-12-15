@@ -10,7 +10,9 @@
   "scripts": {
     "start": "electron .",
     "test": "electron . --self-test",
-    "dist": "electron-builder --win nsis portable --publish never && node scripts/archive-dist.js",
+    "assemble": "node scripts/assemble-modern-runtime.js",
+    "verify:dual": "node scripts/verify-dual-runtime.js",
+    "dist": "node scripts/assemble-modern-runtime.js && electron-builder --win nsis portable --publish never && node scripts/verify-dual-runtime.js && node scripts/archive-dist.js",
     "archive": "node scripts/archive-dist.js"
   },
   "devDependencies": {

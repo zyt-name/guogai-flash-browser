@@ -24,10 +24,20 @@ extraResources:
     to: flash
   - from: resources/ruffle
     to: ruffle
+  - from: resources/fx-cards
+    to: fx-cards
   - from: demo
     to: demo
   - from: build/icon.png
     to: icon.png
+
+# 双运行时：外层是 Electron 11（Win7/8 也能启动），内层新版 Electron 45 放在 exe 同级
+# modern-runtime/ 目录，由 scripts/assemble-modern-runtime.js 生成。
+extraFiles:
+  - from: build/modern-runtime
+    to: modern-runtime
+    filter:
+      - "**/*"
 
 win:
   icon: build/icon.ico

@@ -26,6 +26,11 @@ contextBridge.exposeInMainWorld('browserAPI', {
     set: (patch) => ipcRenderer.invoke('settings:set', patch)
   },
 
+  kernel: {
+    restart: (payload) => ipcRenderer.invoke('kernel:restart', payload),
+    restore: () => ipcRenderer.invoke('kernel:restore')
+  },
+
   cache: {
     info: () => ipcRenderer.invoke('cache:info'),
     clear: () => ipcRenderer.invoke('cache:clear')
@@ -47,6 +52,41 @@ contextBridge.exposeInMainWorld('browserAPI', {
   speed: {
     get: () => ipcRenderer.invoke('speed:get'),
     set: (payload) => ipcRenderer.invoke('speed:set', payload)
+  },
+
+  mem: {
+    get: () => ipcRenderer.invoke('mem:get')
+  },
+
+  fxcards: {
+    get: () => ipcRenderer.invoke('fxcards:get'),
+    active: () => ipcRenderer.invoke('fxcards:active'),
+    setEnabled: (ids) => ipcRenderer.invoke('fxcards:set-enabled', ids),
+    remove: (id) => ipcRenderer.invoke('fxcards:remove', id),
+    reset: () => ipcRenderer.invoke('fxcards:reset'),
+    import: () => ipcRenderer.invoke('fxcards:import')
+  },
+
+  backgrounds: {
+    get: () => ipcRenderer.invoke('backgrounds:get'),
+    active: () => ipcRenderer.invoke('backgrounds:active'),
+    setEnabled: (id) => ipcRenderer.invoke('backgrounds:set-enabled', id),
+    remove: (id) => ipcRenderer.invoke('backgrounds:remove', id),
+    reset: () => ipcRenderer.invoke('backgrounds:reset'),
+    import: () => ipcRenderer.invoke('backgrounds:import')
+  },
+
+  workspaces: {
+    load: () => ipcRenderer.invoke('ws:load'),
+    save: (doc) => ipcRenderer.invoke('ws:save', doc),
+    clearPartition: (id) => ipcRenderer.invoke('ws:clear-partition', id)
+  },
+
+  flashHosts: {
+    list: () => ipcRenderer.invoke('flashHosts:list'),
+    set: (payload) => ipcRenderer.invoke('flashHosts:set', payload),
+    remove: (host) => ipcRenderer.invoke('flashHosts:remove', host),
+    clear: () => ipcRenderer.invoke('flashHosts:clear')
   },
 
   zoom: {
@@ -87,5 +127,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
   onSettingsChanged: (cb) => ipcRenderer.on('settings:changed', (_e, values) => cb(values)),
   onEscape: (cb) => ipcRenderer.on('ui:escape', () => cb()),
   onToast: (cb) => ipcRenderer.on('ui:toast', (_e, text) => cb(text)),
-  onPwdOffer: (cb) => ipcRenderer.on('pwd:offer', (_e, item) => cb(item))
+  onPwdOffer: (cb) => ipcRenderer.on('pwd:offer', (_e, item) => cb(item)),
+  onFlashDetected: (cb) => ipcRenderer.on('flash:detected', (_e, info) => cb(info)),
+  onFlashHidden: (cb) => ipcRenderer.on('flash:hidden', (_e, info) => cb(info))
 });

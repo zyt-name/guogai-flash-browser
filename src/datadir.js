@@ -25,8 +25,106 @@ const MIGRATE_FILES = [
   'passwords.key'
 ];
 
+// Chromium 自己的 Profile 文件：两套内核（Chromium 87 / 156）不能共用同一份，
+// 否则新版会升级 Cookies / Local Storage 的底层格式，旧版再读就坏了。
+const PROFILE_ENTRIES = [
+  'Cookies',
+  'Cookies-journal',
+  'Local Storage',
+  'Session Storage',
+  'IndexedDB',
+  'Cache',
+  'Code Cache',
+  'GPUCache',
+  'Partitions',
+  'Network',
+  'Preferences',
+  'Secure Preferences',
+  'TransportSecurity',
+  'Origin Bound Certs',
+  'QuotaManager',
+  'databases',
+  'File System',
+  'Service Worker',
+  'blob_storage',
+  'DIPS',
+  'SharedStorage',
+  'Trust Tokens',
+  'Local State'
+];
+
 function defaultDataDir(appData) {
   return path.join(appData, APP_DIR_NAME);
+}
+
+function profileDirFor(commonDir, kernelName, chromeMajor) {
+  const leaf =
+    kernelName === 'legacy' ? 'legacy-c87' : 'modern-c' + (parseInt(chromeMajor, 10) || 0);
+  return path.join(commonDir, 'profiles', leaf);
+}
+
+function profileIsEmpty(dir) {
+  try {
+    return !fs.existsSync(dir) || fs.readdirSync(dir).length === 0;
+  } catch (err) {
+    return false;
+  }
+}
+
+function copyRecursive(src, dst) {
+  const st = fs.lstatSync(src);
+  if (st.isDirectory()) {
+    fs.mkdirSync(dst, { recursive: true });
+    fs.readdirSync(src).forEach((name) => copyRecursive(path.join(src, name), path.join(dst, name)));
+  } else if (st.isFile()) {
+    fs.copyFileSync(src, dst);
+  }
+}
+
+function removeRecursive(p) {
+  const st = fs.lstatSync(p);
+  if (st.isDirectory()) {
+    fs.readdirSync(p).forEach((name) => removeRecursive(path.join(p, name)));
+    fs.rmdirSync(p);
+  } else {
+    fs.unlinkSync(p);
+  }
+}
+
+/**
+ * 老版本把 Chromium Profile 直接放在 commonDir 根下。首次按新结构启动旧内核时，
+ * 若目标 profileDir 为空目录，把旧 Profile 条目搬进去（只迁一次，幂等）。
+ * 新版内核目录永远不从 commonDir 旧 Profile 迁移，避免把旧数据库升坏。
+ */
+function migrateLegacyProfile(commonDir, profileDir, entries = PROFILE_ENTRIES) {
+  const done = [];
+  if (!commonDir || !profileDir) return done;
+  if (path.resolve(commonDir) === path.resolve(profileDir)) return done;
+  if (!profileIsEmpty(profileDir)) return done;
+  if (!fs.existsSync(commonDir)) return done;
+  try {
+    fs.mkdirSync(profileDir, { recursive: true });
+  } catch (err) {
+    return done;
+  }
+  for (const name of entries) {
+    const src = path.join(commonDir, name);
+    const dst = path.join(profileDir, name);
+    if (!fs.existsSync(src) || fs.existsSync(dst)) continue;
+    try {
+      fs.renameSync(src, dst);
+      done.push(name);
+    } catch (err) {
+      try {
+        copyRecursive(src, dst);
+        removeRecursive(src);
+        done.push(name);
+      } catch (err2) {
+        /* 单个条目失败不影响其它条目 */
+      }
+    }
+  }
+  return done;
 }
 
 /**
@@ -76,4 +174,14 @@ function migrateData(fromDir, toDir, files = MIGRATE_FILES) {
   return done;
 }
 
-module.exports = { APP_DIR_NAME, PORTABLE_SUBDIR, MIGRATE_FILES, defaultDataDir, resolveDataDir, migrateData };
+module.exports = {
+  APP_DIR_NAME,
+  PORTABLE_SUBDIR,
+  MIGRATE_FILES,
+  PROFILE_ENTRIES,
+  defaultDataDir,
+  resolveDataDir,
+  migrateData,
+  profileDirFor,
+  migrateLegacyProfile
+};

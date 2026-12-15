@@ -159,7 +159,7 @@ function legacyFlashApi() {
 
 /* ---------------------------- 按需请求引擎 ---------------------------- */
 
-function engineWatcher() {
+function engineWatcher(probeOnly) {
   function isFlashElement(el) {
     if (!el || !el.nodeName) return false;
     var tag = el.nodeName;
@@ -192,6 +192,8 @@ function engineWatcher() {
     try {
       console.log('__FLASH_LITE_NEED_ENGINE__');
     } catch (err) {}
+    // 探测模式：只上报，不往页面里拉 Ruffle
+    if (probeOnly) return;
     // 兜底：走自带协议直接加载
     try {
       var s = document.createElement('script');
@@ -247,6 +249,7 @@ function rufflePrelude(extra) {
   cfg.publicPath = 'ruffle://assets/';
   cfg.polyfills = true;
   cfg.favorFlash = false;
+  cfg.preferredRenderer = 'canvas';
   // 调试用：FLASH_LITE_RUFFLE_CONFIG='{"logLevel":"info"}' 打开引擎自身日志
   if (extra) {
     for (var k in extra) {
@@ -262,8 +265,8 @@ function bootstrapSource() {
   return '(' + flashPluginSpoof.toString() + ')();\n(' + legacyFlashApi.toString() + ')();';
 }
 
-function watcherSource() {
-  return '(' + engineWatcher.toString() + ')();';
+function watcherSource(probeOnly) {
+  return '(' + engineWatcher.toString() + ')(' + (probeOnly ? 'true' : 'false') + ');';
 }
 
 let engineCache = null;

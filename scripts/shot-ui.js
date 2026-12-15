@@ -14,7 +14,14 @@ const OUT = path.join(ROOT, '.cache', process.env.SCROLL ? 'shot-settings-bottom
 const VALUES = {
   downloadsEnabled: false,
   blockLocalFile: true,
+  trustAllCerts: true,
   clearCacheOnExit: false,
+  showQuicklinks: true,
+  theme: 'light',
+  startFx: 'dino',
+  kernelMode: 'legacy',
+  wsPreviewInterval: '500',
+  bgAllowBoth: false,
   stats: { blockedDownloads: 3, blockedNavigations: 2, blockedPermissions: 1 }
 };
 
@@ -60,9 +67,29 @@ app.whenReady().then(async () => {
   await new Promise((r) => setTimeout(r, 900));
   await win.webContents.executeJavaScript('document.getElementById("btnSettings").click(); true');
   await new Promise((r) => setTimeout(r, 700));
-  if (process.env.SCROLL) {
+  if (process.env.PAGE) {
     await win.webContents.executeJavaScript(
-      'var b = document.querySelector(".sp-body"); b.scrollTop = b.scrollHeight; true'
+      'document.getElementById("btnOpenFullSettings").click(); true'
+    );
+    await new Promise((r) => setTimeout(r, 500));
+    if (process.env.SEARCH) {
+      await win.webContents.executeJavaScript(
+        'var s = document.getElementById("setSearch"); s.value = ' +
+          JSON.stringify(process.env.SEARCH) +
+          '; s.dispatchEvent(new Event("input", { bubbles: true })); true'
+      );
+      await new Promise((r) => setTimeout(r, 300));
+    } else if (process.env.CAT) {
+      await win.webContents.executeJavaScript(
+        'window.__openSettingsPage({cat:' + JSON.stringify(process.env.CAT) + '}); true'
+      );
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+  if (process.env.SCROLL) {
+    const sel = process.env.PAGE ? '.set-scroll' : '.sp-body';
+    await win.webContents.executeJavaScript(
+      'var b = document.querySelector(' + JSON.stringify(sel) + '); b.scrollTop = b.scrollHeight; true'
     );
     await new Promise((r) => setTimeout(r, 500));
   }

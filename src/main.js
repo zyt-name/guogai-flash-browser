@@ -1,14 +1,26 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, Menu, session, protocol, shell, webContents } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, session, protocol, shell, dialog, webContents, net, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+const { pathToFileURL } = require('url');
+const kernel = require('./kernel');
 const HistoryStore = require('./store');
 const JsonStore = require('./jsonstore');
 const PasswordStore = require('./passwords');
 const datadir = require('./datadir');
 const flashInject = require('./flash-inject');
+const FlashRules = require('./flash-rules');
+const FlashHostStore = require('./flash-hosts');
 const SettingsStore = require('./settings');
+const FxCardStore = require('./fx-cards');
+const BackgroundStore = require('./backgrounds');
+const WorkspaceStore = require('./workspaces');
+const Handoff = require('./handoff');
+const RuntimeLayout = require('./runtime-layout');
+const KernelRoute = require('./kernel-route');
 
 // Flash 引擎：优先用内置 PPAPI 真插件（能开 TCP，4399 联网页游才跑得动），
 // 找不到插件才退回 Ruffle。选择在资源路径解析之后决定，见「内置 Flash 插件」段。
@@ -34,18 +46,27 @@ if (process.env.FLASH_LITE_FLAGS) {
   });
 }
 
-// ruffle:// 用于给页面提供引擎文件。声明成「标准 + 安全 + 可 fetch + 允许跨域」，
-// 否则新版本引擎用 fetch 取 WASM 时会被当成跨域请求直接拒掉（Failed to fetch）。
+// ruffle:// 用于给页面提供引擎文件，ggbg:// 用于起始页自定义背景。
+// 声明成「标准 + 安全 + 可 fetch + 允许跨域」，否则新版本引擎用 fetch 取 WASM 时
+// 会被当成跨域请求直接拒掉（Failed to fetch）。
+// 新版 Electron 在 ready 前只允许调用一次 registerSchemesAsPrivileged，必须合并注册。
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'ruffle',
     privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
+  },
+  {
+    // 起始页自定义背景（图片 / 视频）走这个协议，
+    // 避免把几十兆的视频编成 data URL 塞进渲染进程
+    scheme: 'ggbg',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
   }
 ]);
 
+// 旧内核里仍是 Chrome/87；新版内核自动带上真实 Chromium 版本
 const CHROME_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
-  'Chrome/87.0.4280.141 Safari/537.36';
+  'Chrome/' + (process.versions.chrome || '87.0.4280.141') + ' Safari/537.36';
 
 // 可执行 / 可被系统直接运行的扩展名：无论下载开关如何，一律拒绝
 const DOWNLOAD_BLOCKED = [
@@ -66,29 +87,52 @@ const DENIED_PERMISSIONS = [
 /* 数据目录                                                            */
 /* ------------------------------------------------------------------ */
 
-// 便携版数据跟着 exe 走（详见 src/datadir.js 的说明）
+// 便携版数据跟着 exe 走（详见 src/datadir.js 的说明）。
+// 业务数据放 commonDir；Chromium 自己的 Profile 按内核隔离到 profiles/legacy-c87 与
+// profiles/modern-c<chromeMajor>，app.setPath('userData', profileDir) 只给 Electron 用。
+// 单实例锁改在 commonDir 上申请（见文件末尾），申请成功后再切到 profileDir，
+// 这样两套内核共用一把锁、Profile 仍然彼此隔离。
 const DATA_INFO = (function setupDataDir() {
   const plan = datadir.resolveDataDir({
     appData: app.getPath('appData'),
     portableDir: process.env.PORTABLE_EXECUTABLE_DIR || '',
     override: process.env.FLASH_LITE_DATA_DIR || ''
   });
-  let dir = plan.dir;
+  let commonDir = plan.dir;
   try {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(commonDir, { recursive: true });
   } catch (err) {
     // 便携版放在只读位置（比如光盘、只读 U 盘）时退回默认目录，保证还能启动
-    dir = datadir.defaultDataDir(app.getPath('appData'));
+    commonDir = datadir.defaultDataDir(app.getPath('appData'));
     try {
-      fs.mkdirSync(dir, { recursive: true });
+      fs.mkdirSync(commonDir, { recursive: true });
     } catch (err2) {
       /* 连这里都不行就让 Electron 自己处理 */
     }
   }
-  app.setPath('userData', dir);
   let migrated = [];
-  if (plan.portable && dir === plan.dir) migrated = datadir.migrateData(plan.legacy, dir);
-  return { dir, portable: plan.portable && dir === plan.dir, overridden: plan.overridden, migrated };
+  if (plan.portable && commonDir === plan.dir) migrated = datadir.migrateData(plan.legacy, commonDir);
+
+  const kernelName = kernel.actualKernel();
+  const profileDir = datadir.profileDirFor(commonDir, kernelName, kernel.chromeMajor);
+  // 只有旧内核才接盘老版本直接放在 commonDir 根下的 Chromium Profile
+  let profileMigrated = [];
+  if (kernelName === 'legacy') profileMigrated = datadir.migrateLegacyProfile(commonDir, profileDir);
+  try {
+    fs.mkdirSync(profileDir, { recursive: true });
+  } catch (err) {
+    /* 让 Electron 自己处理 */
+  }
+  return {
+    dir: commonDir,
+    commonDir,
+    profileDir,
+    kernelName,
+    portable: plan.portable && commonDir === plan.dir,
+    overridden: plan.overridden,
+    migrated,
+    profileMigrated
+  };
 })();
 
 app.userAgentFallback = CHROME_UA;
@@ -97,12 +141,24 @@ app.userAgentFallback = CHROME_UA;
 /* 资源路径                                                            */
 /* ------------------------------------------------------------------ */
 
+function resourceCandidates(name) {
+  const list = [];
+  if (process.resourcesPath) list.push(path.join(process.resourcesPath, name));
+  // 内层运行时（legacy-runtime/ 或 modern-runtime/ 里的 exe）：共享资源在外层 resources/
+  try {
+    list.push(path.join(path.dirname(process.execPath), '..', 'resources', name));
+  } catch (err) {
+    /* ignore */
+  }
+  list.push(path.join(__dirname, '..', 'resources', name));
+  return list;
+}
+
 function resolveResourceDir(name) {
   const list = [];
   if (process.env.FLASH_LITE_RUFFLE_DIR && name === 'ruffle') list.push(process.env.FLASH_LITE_RUFFLE_DIR);
-  if (process.resourcesPath) list.push(path.join(process.resourcesPath, name));
-  list.push(path.join(__dirname, '..', 'resources', name));
-  return list.find((p) => p && fs.existsSync(p)) || path.join(__dirname, '..', 'resources', name);
+  const cands = resourceCandidates(name);
+  return list.concat(cands).find((p) => p && fs.existsSync(p)) || path.join(__dirname, '..', 'resources', name);
 }
 
 const RUFFLE_DIR = resolveResourceDir('ruffle');
@@ -116,9 +172,8 @@ function ruffleVersion() {
 }
 
 function demoDir() {
-  const packaged = path.join(process.resourcesPath || '', 'demo');
-  if (fs.existsSync(packaged)) return packaged;
-  return path.join(__dirname, '..', 'demo');
+  const cands = resourceCandidates('demo');
+  return cands.find((p) => p && fs.existsSync(p)) || path.join(__dirname, '..', 'demo');
 }
 
 /* ------------------------------------------------------------------ */
@@ -181,8 +236,10 @@ function findFlashPlugin() {
   return pool.sort((a, b) => cmpVersion(b.version, a.version))[0] || null;
 }
 
+// 只有旧内核（Chromium 87）支持 PPAPI；新版内核强制走 Ruffle / 探测模式，
+// 绝不追加 --no-sandbox / --ppapi-flash-path / --allow-outdated-plugins。
 const RUNTIME_FLASH =
-  process.env.FLASH_LITE_ENGINE === 'ruffle' ? null : findFlashPlugin();
+  kernel.supportsPPAPI && process.env.FLASH_LITE_ENGINE !== 'ruffle' ? findFlashPlugin() : null;
 const USE_REAL_FLASH = !!RUNTIME_FLASH;
 
 if (USE_REAL_FLASH) {
@@ -192,8 +249,8 @@ if (USE_REAL_FLASH) {
   app.commandLine.appendSwitch('ppapi-flash-path', RUNTIME_FLASH.file);
   app.commandLine.appendSwitch('ppapi-flash-version', RUNTIME_FLASH.version);
   app.commandLine.appendSwitch('allow-outdated-plugins');
-} else {
-  // 退回 Ruffle 时才需要：跨域 iframe（游戏容器）才能被调试协议按上下文注入引擎
+} else if (kernel.isLegacyKernel) {
+  // 旧内核退回 Ruffle 时才需要：跨域 iframe（游戏容器）才能被调试协议按上下文注入引擎
   app.commandLine.appendSwitch('disable-site-isolation-trials');
 }
 
@@ -204,13 +261,13 @@ if (USE_REAL_FLASH) {
 // 注意：Chromium 只认最后一次出现的 --disable-features，
 // 分多次 appendSwitch 会互相覆盖，所以全部攒在一个数组里一次性下传。
 const DISABLED_FEATURES = [
-  'FlashDeprecationWarning', // 别弹「Flash 即将被移除」
   // 页游掉帧的头号原因：窗口被别的窗口盖住 / 远程桌面 / 最小化再恢复时，
   // Windows 原生遮挡检测会把整窗渲染降频。关掉它，被遮挡时也能跑满帧。
   // 注意这里只关「遮挡检测」，不是把后台标签页也全部解禁——
   // 那样隐藏的标签页会一直满速跑，内存和 CPU 反而更高。
   'CalculateNativeWinOcclusion',
   // 下面这些是纯省内存/省唤醒：本浏览器用不上，常年白占几十 MB
+  // （新版 Chromium 已不认识的特性名会被忽略）
   'SpareRendererForSitePerProcess', // 常驻备用渲染进程
   'BackForwardCache', // 前进后退整页缓存
   'Translate',
@@ -223,6 +280,7 @@ const DISABLED_FEATURES = [
   'PreloadMediaEngagementData',
   'HardwareMediaKeyHandling'
 ];
+if (kernel.supportsPPAPI) DISABLED_FEATURES.unshift('FlashDeprecationWarning'); // 别弹「Flash 即将被移除」
 app.commandLine.appendSwitch('disable-features', DISABLED_FEATURES.join(','));
 
 // 后台杂活全关：组件更新、崩溃上报、域名可靠性上报、同步、超链接审计
@@ -237,13 +295,6 @@ app.commandLine.appendSwitch('no-pings');
 /* 内置 Flash 引擎：Ruffle（WASM，无需安装插件）                        */
 /* ------------------------------------------------------------------ */
 
-protocol.registerSchemesAsPrivileged([
-  {
-    scheme: 'ruffle',
-    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
-  }
-]);
-
 let ruffleSource = null;
 
 function getRuffleSource() {
@@ -254,14 +305,48 @@ function getRuffleSource() {
   return ruffleSource;
 }
 
-function registerRuffleProtocol() {
+function protocolHandleSupported(ses) {
+  return !!(ses && ses.protocol && typeof ses.protocol.handle === 'function');
+}
+
+// 每个会话都要单独注册：工作台用独立分区，页面里的 ruffle:// 请求走的是
+// 该分区自己的 session，只注册默认会话会导致工作台里的 Flash 兜底引擎取不到 wasm。
+// 旧内核走 registerBufferProtocol，新版 Electron（25+）走 protocol.handle。
+function registerRuffleProtocol(ses) {
+  const target = ses || session.defaultSession;
   const mime = {
     '.js': 'text/javascript',
     '.wasm': 'application/wasm',
     '.json': 'application/json',
     '.map': 'application/json'
   };
-  protocol.registerBufferProtocol(
+  const mimeOf = (file) => mime[path.extname(file).toLowerCase()] || 'application/octet-stream';
+
+  if (protocolHandleSupported(target)) {
+    target.protocol.handle('ruffle', async (request) => {
+      let rel = '';
+      try {
+        const u = new URL(request.url);
+        rel = decodeURIComponent(u.pathname).replace(/^\/+/, '');
+        const root = path.resolve(RUFFLE_DIR);
+        const file = path.resolve(root, rel);
+        if (file !== root && !file.startsWith(root + path.sep)) {
+          return new Response('forbidden', { status: 403 });
+        }
+        const data = await fs.promises.readFile(file);
+        if (process.env.FLASH_LITE_FRAME_DEBUG) {
+          console.log('RUFFLE-FILE OK ' + data.length + ' ' + rel);
+        }
+        return new Response(data, { headers: { 'content-type': mimeOf(file) } });
+      } catch (err) {
+        if (process.env.FLASH_LITE_FRAME_DEBUG) console.log('RUFFLE-FILE MISS ' + rel);
+        return new Response('not found', { status: 404 });
+      }
+    });
+    return;
+  }
+
+  target.protocol.registerBufferProtocol(
     'ruffle',
     (request, callback) => {
       try {
@@ -280,13 +365,63 @@ function registerRuffleProtocol() {
             callback({ error: -6 });
             return;
           }
-          callback({ mimeType: mime[path.extname(file).toLowerCase()] || 'application/octet-stream', data });
+          callback({ mimeType: mimeOf(file), data });
         });
       } catch (err) {
         callback({ error: -2 });
       }
     },
     (err) => console.error('ruffle protocol error:', err)
+  );
+}
+
+// ggbg://media/<文件名> → userData/backgrounds/<文件名>
+// 只认 basename，天然挡掉 ../ 穿越；文件不存在就 404。
+function registerBackgroundProtocol(ses) {
+  const target = ses || session.defaultSession;
+
+  if (protocolHandleSupported(target)) {
+    target.protocol.handle('ggbg', async (request) => {
+      try {
+        const u = new URL(request.url);
+        if (u.hostname !== 'media') return new Response('forbidden', { status: 403 });
+        const name = path.basename(decodeURIComponent(u.pathname));
+        const root = bgStore ? bgStore.userDir : path.join(DATA_INFO.dir, 'backgrounds');
+        const full = path.join(root, name);
+        if (!full.startsWith(root + path.sep) || !fs.existsSync(full)) {
+          return new Response('not found', { status: 404 });
+        }
+        // net.fetch(file://) 天然支持 Range，视频可以拖动进度条
+        return net.fetch(pathToFileURL(full).toString());
+      } catch (err) {
+        return new Response('bad request', { status: 400 });
+      }
+    });
+    return;
+  }
+
+  target.protocol.registerFileProtocol(
+    'ggbg',
+    (request, callback) => {
+      try {
+        const u = new URL(request.url);
+        if (u.hostname !== 'media') {
+          callback({ error: -10 });
+          return;
+        }
+        const name = path.basename(decodeURIComponent(u.pathname));
+        const root = bgStore ? bgStore.userDir : path.join(DATA_INFO.dir, 'backgrounds');
+        const full = path.join(root, name);
+        if (!full.startsWith(root + path.sep) || !fs.existsSync(full)) {
+          callback({ error: -6 });
+          return;
+        }
+        callback({ path: full });
+      } catch (err) {
+        callback({ error: -2 });
+      }
+    },
+    (err) => console.error('ggbg protocol error:', err)
   );
 }
 
@@ -299,6 +434,7 @@ const RUFFLE_PRELUDE = `(function(){
   cfg.letterbox = 'on';
   cfg.scale = 'showAll';
   cfg.allowScriptAccess = true;
+  cfg.preferredRenderer = 'canvas';
   cfg.contextMenu = 'rightClickOnly';
   cfg.publicPath = 'ruffle://assets/';
   window.RufflePlayer.config = cfg;
@@ -326,7 +462,7 @@ function injectRuffle(contents) {
  * 先注入轻量伪装脚本，等它发现 Flash 元素再回传，主进程只把 Ruffle 引擎
  * 送进真正需要的那一个 frame（没 Flash 的 iframe 不加载引擎）。
  */
-function installFrameEngine(contents) {
+function installFrameEngine(contents, probeOnly) {
   const dbg = contents.debugger;
   const log = (msg) => {
     if (process.env.FLASH_LITE_FRAME_DEBUG) console.log('DBG ' + msg);
@@ -338,7 +474,8 @@ function installFrameEngine(contents) {
     return;
   }
 
-  const bootstrap = flashInject.bootstrapSource() + '\n' + flashInject.watcherSource();
+  const bootstrap =
+    flashInject.bootstrapSource() + '\n' + flashInject.watcherSource(!!probeOnly);
   const injected = new Set();
   contents.__contexts = injected;
 
@@ -360,15 +497,25 @@ function installFrameEngine(contents) {
       injected.add(ctx.id);
       evaluate(bootstrap, ctx.id);
     } else if (method === 'Runtime.consoleAPICalled' && params && params.args && params.args[0] && params.args[0].value === '__FLASH_LITE_NEED_ENGINE__') {
+      const ctxId = params.executionContextId;
+      if (probeOnly) {
+        log('probe detect(ctx) ctx=' + ctxId);
+        flashDetected(contents, { kind: 'dom', reason: 'dom' });
+        return;
+      }
       const code = flashInject.engineSource(RUFFLE_DIR);
       if (!code) return;
-      const ctxId = params.executionContextId;
       log('engine request ctx=' + ctxId);
       evaluate(code, ctxId);
     } else if (method === 'Runtime.bindingCalled' && params && params.name === '__flashLiteNeedEngine') {
+      const ctxId = params.executionContextId;
+      if (probeOnly) {
+        log('probe detect(binding) ctx=' + ctxId);
+        flashDetected(contents, { kind: 'dom', reason: 'dom' });
+        return;
+      }
       const code = flashInject.engineSource(RUFFLE_DIR);
       if (!code) return;
-      const ctxId = params.executionContextId;
       log('engine request ctx=' + ctxId);
       evaluate(code, ctxId);
     }
@@ -414,8 +561,8 @@ function localRoots() {
 function isLocalFileAllowed(navUrl) {
   const raw = String(navUrl || '').trim();
   if (!/^file:/i.test(raw)) return true;
-  // 网络共享路径（file:////server/share）一律不认
-  if (/^file:\/{3,}/i.test(raw) || /^file:\\\\/i.test(raw)) return false;
+  // 网络共享路径（file:////server/share 或反斜杠形式）一律不认
+  if (/^file:\/{4,}/i.test(raw) || /^file:\\\\/i.test(raw)) return false;
   try {
     let p = decodeURIComponent(new URL(raw).pathname);
     if (/^\/[a-zA-Z]:/.test(p)) p = p.slice(1);
@@ -445,7 +592,165 @@ let settings = null;
 let quickStore = null;
 let prefs = null;
 let passwords = null;
+let fxCards = null;
+let bgStore = null;
+let wsStore = null;
+let flashHosts = null;
 let speedFactor = 1;
+let HANDOFF_SESSION = null;
+let kernelSwitching = false;
+// 便携版由外层 NSIS 自解压壳启动，壳会等「它拉起的 exe」退出后清掉临时目录。
+// 热切换时外层退得太早会把 modern-runtime 一起删掉，所以便携版里外层进程
+// 先隐藏驻留，等新内核退出再跟着退出，让解压壳最后才清理。
+let switchingGuardian = false;
+
+// 页面 Flash 运行模式：
+//   ppapi  = 兼容版（旧版内核）+ 真 PPAPI 插件
+//   ruffle = 现代版 / 旧版无插件时的内置 Ruffle 兜底
+//   probe  = 仅自测钩子使用的探测模式：只伪装 + 抓 DOM/网络信号，绝不注入 Ruffle
+let flashProbeOverride = false;
+let flashDetectedCount = 0;
+const flashTabs = new Map();
+let currentFlashPrompt = null;
+
+function pageFlashMode() {
+  if (USE_REAL_FLASH) return 'ppapi';
+  if (kernel.isLegacyKernel) return 'ruffle';
+  if (flashProbeOverride) return 'probe';
+  return 'ruffle';
+}
+
+function flashProbeActive() {
+  return pageFlashMode() === 'probe';
+}
+
+function flashResetTab(contents, navUrl) {
+  if (!contents || contents.isDestroyed()) return;
+  const id = contents.id;
+  const tab = { sites: new Set(), navUrl: String(navUrl || '') };
+  flashTabs.set(id, tab);
+  if (currentFlashPrompt && currentFlashPrompt.tabId === id) currentFlashPrompt = null;
+  if (win && !win.isDestroyed()) win.webContents.send('flash:hidden', { tabId: id });
+  if (!flashProbeActive()) return;
+  const url = String(navUrl || '');
+  if (!/^https?:\/\//i.test(url)) return;
+  const pred = FlashRules.predictUrl(url, { includeDemo: false });
+  if (!pred || !pred.site) return;
+  const remembered = flashHosts ? flashHosts.get(pred.site) : null;
+  if (remembered && remembered.mode === 'ignore') return;
+  const sensitive = !!pred.sensitive;
+  if (tab.sites.has(pred.site)) return;
+  tab.sites.add(pred.site);
+  flashDetectedCount += 1;
+  currentFlashPrompt = {
+    tabId: id,
+    host: pred.host,
+    site: pred.site,
+    url: pred.url,
+    sensitive
+  };
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('flash:detected', {
+      tabId: id,
+      host: pred.host,
+      site: pred.site,
+      url: pred.url,
+      reason: pred.reason,
+      predicted: true,
+      sensitive,
+      remembered: remembered ? remembered.mode : null,
+      canRemember: !sensitive && /^https?:\/\//i.test(url)
+    });
+  }
+}
+
+function flashDetected(contents, info) {
+  if (!contents || contents.isDestroyed()) return;
+  if (!flashProbeActive()) return;
+  if (!win || win.isDestroyed()) return;
+  const raw = info || {};
+  let pageUrl = '';
+  try {
+    pageUrl = contents.getURL ? contents.getURL() : '';
+  } catch (err) {
+    pageUrl = '';
+  }
+  if (!/^https?:\/\//i.test(pageUrl)) pageUrl = String(raw.url || '');
+  if (!/^https?:\/\//i.test(pageUrl)) return;
+  let host = '';
+  try {
+    host = new URL(pageUrl).hostname.toLowerCase();
+  } catch (err) {
+    return;
+  }
+  const site = FlashRules.siteOfHost(host);
+  if (!site) return;
+  const remembered = flashHosts ? flashHosts.get(site) : null;
+  if (remembered && remembered.mode === 'ignore') return;
+  let tab = flashTabs.get(contents.id);
+  if (!tab) {
+    tab = { sites: new Set(), navUrl: pageUrl };
+    flashTabs.set(contents.id, tab);
+  }
+  if (tab.sites.has(site)) return;
+  tab.sites.add(site);
+  flashDetectedCount += 1;
+  const sensitive = FlashRules.isHighSensitivityHost(host);
+  let reason = String(raw.reason || raw.kind || 'runtime');
+  if (raw.kind === 'dom') reason = 'dom';
+  currentFlashPrompt = { tabId: contents.id, host, site, url: pageUrl, sensitive };
+  win.webContents.send('flash:detected', {
+    tabId: contents.id,
+    host,
+    site,
+    url: pageUrl,
+    reason,
+    predicted: false,
+    sensitive,
+    remembered: remembered ? remembered.mode : null,
+    canRemember: !sensitive && /^https?:\/\//i.test(pageUrl)
+  });
+}
+
+function noteNetworkFlash(details, kind) {
+  if (!flashProbeActive() || !details) return;
+  const url = String(details.url || '');
+  if (!/^https?:\/\//i.test(url)) return;
+  let wc = null;
+  try {
+    if (details.webContentsId) wc = webContents.fromId(details.webContentsId);
+  } catch (err) {
+    wc = null;
+  }
+  if (!wc || wc.isDestroyed()) return;
+  if (typeof wc.getType === 'function' && wc.getType() !== 'webview') return;
+  flashDetected(wc, { url: wc.getURL ? wc.getURL() : url, kind, reason: kind });
+}
+// 内存告警线（MB）：常驻 5 个进程约 400MB，开几个标签页 600-900MB，
+// 真 Flash 页游跑久了会往 1GB 以上走 —— 到 900MB 就开始把图标染成橙色提醒。
+const MEM_WARN_MB = 900;
+
+// 进程按类型归组，告诉用户内存到底被谁占了（单个标签页也高时，大多是 Flash/GPU 的固定开销）
+const MEM_GROUPS = [
+  { key: 'tab', label: '页面' },
+  { key: 'plugin', label: 'Flash 插件' },
+  { key: 'gpu', label: 'GPU' },
+  { key: 'browser', label: '主进程' },
+  { key: 'ui', label: '界面' },
+  { key: 'utility', label: '服务进程' },
+  { key: 'base', label: '基础进程' }
+];
+function memGroupKey(type) {
+  switch (type) {
+    case 'Tab': return 'tab';
+    case 'Pepper Plugin':
+    case 'Pepper Plugin Broker': return 'plugin';
+    case 'GPU': return 'gpu';
+    case 'Browser': return 'browser';
+    case 'Utility': return 'utility';
+    default: return 'base';
+  }
+}
 let lastPwdOffer = null;
 let fallback = null;
 let lastRecorded = '';
@@ -454,10 +759,53 @@ let lastRecorded = '';
 /* 窗口                                                                */
 /* ------------------------------------------------------------------ */
 
+function restoredWindowBounds() {
+  const out = { width: 1280, height: 840, x: 0, y: 0, positioned: false };
+  const info = HANDOFF_SESSION && HANDOFF_SESSION.window;
+  if (!info || !info.bounds) return out;
+  try {
+    const raw = info.bounds;
+    const w0 = Math.round(Number(raw.width) || 1280);
+    const h0 = Math.round(Number(raw.height) || 840);
+    const display = screen.getDisplayMatching({ x: Number(raw.x) || 0, y: Number(raw.y) || 0, width: w0, height: h0 });
+    const area = display.workArea;
+    const width = Math.max(880, Math.min(w0, area.width));
+    const height = Math.max(560, Math.min(h0, area.height));
+    let x = Number.isFinite(Number(raw.x)) ? Math.round(Number(raw.x)) : area.x + Math.round((area.width - width) / 2);
+    let y = Number.isFinite(Number(raw.y)) ? Math.round(Number(raw.y)) : area.y + Math.round((area.height - height) / 2);
+    x = Math.max(area.x, Math.min(x, area.x + area.width - width));
+    y = Math.max(area.y, Math.min(y, area.y + area.height - height));
+    return { width, height, x, y, positioned: true };
+  } catch (err) {
+    return out;
+  }
+}
+
 function createWindow() {
+  const mainPrefs = {
+    preload: path.join(__dirname, 'preload.js'),
+    contextIsolation: true,
+    nodeIntegration: false,
+    nodeIntegrationInSubFrames: false,
+    // 注：Chromium 87 下 webviewTag 与 sandbox 同时开启会让渲染进程崩溃，
+    // 这里依赖 nodeIntegration=false + contextIsolation，网页无法触达 Node 与系统。
+    // 新版内核则开启渲染进程沙箱（preload.js 只用到 electron 模块，天然兼容）。
+    webviewTag: true,
+    plugins: USE_REAL_FLASH,
+    spellcheck: false,
+    allowRunningInsecureContent: false,
+    webSecurity: true
+  };
+  if (kernel.isLegacyKernel) {
+    mainPrefs.enableRemoteModule = false;
+  } else {
+    mainPrefs.sandbox = true;
+  }
+  const restored = restoredWindowBounds();
   win = new BrowserWindow({
-    width: 1280,
-    height: 840,
+    width: restored.width,
+    height: restored.height,
+    ...(restored.positioned ? { x: restored.x, y: restored.y } : {}),
     minWidth: 880,
     minHeight: 560,
     frame: false,
@@ -465,24 +813,20 @@ function createWindow() {
     backgroundColor: '#ffffff',
     title: '锅盖浏览器',
     icon: path.join(__dirname, 'ui', 'logo.png'),
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      nodeIntegrationInSubFrames: false,
-      // 注：Chromium 87 下 webviewTag 与 sandbox 同时开启会让渲染进程崩溃，
-      // 这里依赖 nodeIntegration=false + contextIsolation，网页无法触达 Node 与系统
-      webviewTag: true,
-      plugins: USE_REAL_FLASH,
-      spellcheck: false,
-      enableRemoteModule: false,
-      allowRunningInsecureContent: false,
-      webSecurity: true
-    }
+    webPreferences: mainPrefs
   });
 
   win.loadFile(path.join(__dirname, 'ui', 'index.html'));
-  win.once('ready-to-show', () => win.show());
+  win.once('ready-to-show', () => {
+    if (HANDOFF_SESSION && HANDOFF_SESSION.window && HANDOFF_SESSION.window.maximized) {
+      try {
+        win.maximize();
+      } catch (err) {
+        /* ignore */
+      }
+    }
+    win.show();
+  });
 
   const sendWinState = () => {
     if (win && !win.isDestroyed()) win.webContents.send('win:state', { maximized: win.isMaximized() });
@@ -498,19 +842,31 @@ function createWindow() {
     // Ctrl+滚轮缩放的监听也必须装到子帧里，否则焦点在 iframe 内时滚轮收不到。
     // 只开 preload 注入，nodeIntegration 仍为 false，子帧拿不到 Node。
     webPreferences.nodeIntegrationInSubFrames = true;
-    webPreferences.additionalArguments = USE_REAL_FLASH ? [] : ['--flash-lite-ruffle=' + RUFFLE_DIR];
+    const pfMode = pageFlashMode();
+    webPreferences.additionalArguments =
+      pfMode === 'probe'
+        ? ['--flash-lite-mode=probe-only']
+        : pfMode === 'ruffle'
+          ? ['--flash-lite-ruffle=' + RUFFLE_DIR]
+          : [];
     webPreferences.nodeIntegration = false;
     webPreferences.contextIsolation = true;
     webPreferences.webSecurity = true;
     webPreferences.allowRunningInsecureContent = false;
     webPreferences.plugins = USE_REAL_FLASH;
-    // window.open 必须走原生路径：Electron 默认的旧实现返回 BrowserWindowProxy，
-    // 既不建立 window.opener，弹窗里的 postMessage 也回不到原页面——
-    // QQ/微信扫码登录「扫完码主页面没反应」就是这么来的。
-    webPreferences.nativeWindowOpen = true;
     webPreferences.experimentalFeatures = false;
-    webPreferences.enableRemoteModule = false;
     webPreferences.spellcheck = false;
+    if (kernel.isLegacyKernel) {
+      // window.open 必须走原生路径：Electron 默认的旧实现返回 BrowserWindowProxy，
+      // 既不建立 window.opener，弹窗里的 postMessage 也回不到原页面——
+      // QQ/微信扫码登录「扫完码主页面没反应」就是这么来的。
+      webPreferences.nativeWindowOpen = true;
+      webPreferences.enableRemoteModule = false;
+      webPreferences.sandbox = false;
+    } else {
+      // 新版内核强制沙箱 + Site Isolation；guest-preload.js 已去掉 fs/path 依赖
+      webPreferences.sandbox = true;
+    }
     if (params.src && !ALLOWED_NAV.test(params.src)) event.preventDefault();
     if (params.src && !isLocalFileAllowed(params.src)) event.preventDefault();
   });
@@ -740,6 +1096,7 @@ function recordHistory(url, title) {
 
 function setupView(contents) {
   contents.setUserAgent(CHROME_UA);
+  const tabWcId = contents.id;
 
   // 只有“当前标签页”才向界面推送状态，避免后台标签页抢占地址栏
   const push = () => {
@@ -747,6 +1104,8 @@ function setupView(contents) {
   };
 
   contents.once('destroyed', () => {
+    flashTabs.delete(tabWcId);
+    if (currentFlashPrompt && currentFlashPrompt.tabId === tabWcId) currentFlashPrompt = null;
     if (viewWC === contents) viewWC = null;
   });
 
@@ -770,14 +1129,22 @@ function setupView(contents) {
     /* ignore */
   }
 
-  if (!USE_REAL_FLASH) {
-    // 兜底模式：注入 Ruffle 接管所有 Flash 内容
-    installFrameEngine(contents);
+  const initialFlashMode = pageFlashMode();
+  if (initialFlashMode !== 'ppapi') {
+    // 兜底模式：注入 Ruffle 接管 Flash；探测模式只挂探针，发现 Flash 只上报不拉引擎
+    installFrameEngine(contents, initialFlashMode === 'probe');
   }
 
   contents.on('dom-ready', () => {
-    if (!USE_REAL_FLASH) injectRuffle(contents);
+    if (pageFlashMode() === 'ruffle') injectRuffle(contents);
     applySpeed(contents);
+    push();
+  });
+
+  // 主帧开始新导航：清掉本标签页的 Flash 去重状态、收起旧提示条，并做第一/二层预测
+  contents.on('did-start-navigation', (_e, navUrl, isInPlace, isMainFrame) => {
+    if (!isMainFrame || isInPlace) return;
+    flashResetTab(contents, navUrl);
     push();
   });
 
@@ -903,28 +1270,55 @@ function attachWindowOpenPolicy(contents) {
   if (!contents || contents.__winPolicy) return;
   contents.__winPolicy = true;
 
-  contents.on('new-window', (event, navUrl, frameName, disposition, options) => {
-    if (!navUrl) {
-      event.preventDefault();
-      return;
-    }
+  const checkUrl = (navUrl) => {
+    if (!navUrl) return false;
     if (!ALLOWED_NAV.test(navUrl) || (settings.get('blockLocalFile') && !isLocalFileAllowed(navUrl))) {
-      event.preventDefault();
       settings.bump('blockedNavigations');
       notifySafety('已拦截弹窗：' + String(navUrl).slice(0, 70));
-      return;
+      return false;
     }
     // about:blank / data: 这类占位弹窗直接丢掉，别开一个空白标签
-    if (/^(about:blank|about:srcdoc|data:|blob:)/i.test(navUrl)) {
+    if (/^(about:blank|about:srcdoc|data:|blob:)/i.test(navUrl)) return false;
+    return true;
+  };
+
+  if (typeof contents.setWindowOpenHandler === 'function') {
+    // 新版 Electron（22+）移除了 new-window 事件，改走 setWindowOpenHandler
+    contents.setWindowOpenHandler((details) => {
+      const navUrl = details && details.url;
+      const options = parseWindowFeatures(details && details.features);
+      const disposition = (details && details.disposition) || 'default';
+      if (!checkUrl(navUrl)) return { action: 'deny' };
+      // features 已经解析成 width/height；按与旧内核一致的口径判断是否弹窗
+      if (wantsPopupWindow(navUrl, 'new-window', options)) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: buildChildOptions(options)
+        };
+      }
+      if (win && !win.isDestroyed()) win.webContents.send('ui:open-tab', navUrl);
+      return { action: 'deny' };
+    });
+    contents.on('did-create-window', (child) => {
+      try {
+        if (child && !child.isDestroyed()) child.webContents.setUserAgent(CHROME_UA);
+      } catch (err) {
+        /* ignore */
+      }
+    });
+    return;
+  }
+
+  // Electron 11：原生建窗流程（不 preventDefault）才能保住 window.opener
+  contents.on('new-window', (event, navUrl, frameName, disposition, options) => {
+    if (!checkUrl(navUrl)) {
       event.preventDefault();
       return;
     }
-
     if (wantsPopupWindow(navUrl, disposition, options)) {
       applyChildOptions(options);
       return; // 不 preventDefault，交给 Chromium 建窗（opener 才保得住）
     }
-
     event.preventDefault();
     if (win && !win.isDestroyed()) win.webContents.send('ui:open-tab', navUrl);
   });
@@ -948,26 +1342,48 @@ function wantsPopupWindow(navUrl, disposition, options) {
   return LOGIN_POPUP_HOST.test(popupHostOf(navUrl));
 }
 
+// setWindowOpenHandler 的 details.features 是 "width=520,height=420" 这样的字符串
+function parseWindowFeatures(features) {
+  const out = {};
+  String(features || '')
+    .split(',')
+    .forEach((part) => {
+      const m = /^\s*([a-zA-Z]+)\s*=\s*(.+?)\s*$/.exec(part);
+      if (!m) return;
+      const k = m[1].toLowerCase();
+      if (k !== 'width' && k !== 'height') return;
+      const n = parseInt(m[2], 10);
+      if (Number.isFinite(n)) out[k] = n;
+    });
+  return out;
+}
+
 function childWebPreferences() {
-  return {
+  const prefs = {
     preload: path.join(__dirname, 'guest-preload.js'),
     contextIsolation: true,
     nodeIntegration: false,
     nodeIntegrationInSubFrames: false,
     webviewTag: false,
     plugins: USE_REAL_FLASH,
-    nativeWindowOpen: true,
     webSecurity: true,
     allowRunningInsecureContent: false,
-    enableRemoteModule: false,
     spellcheck: false,
     devTools: true
   };
+  if (kernel.isLegacyKernel) {
+    prefs.nativeWindowOpen = true;
+    prefs.enableRemoteModule = false;
+    prefs.sandbox = false;
+  } else {
+    prefs.sandbox = true;
+  }
+  return prefs;
 }
 
 // 弹窗自己传进来的偏好一概不认，尺寸夹到合理范围，挂成主窗口的子窗口
-function applyChildOptions(options) {
-  const opts = options || {};
+function buildChildOptions(options) {
+  const opts = Object.assign({}, options || {});
   if (win && !win.isDestroyed()) opts.parent = win;
   opts.autoHideMenuBar = true;
   opts.backgroundColor = '#ffffff';
@@ -975,6 +1391,14 @@ function applyChildOptions(options) {
   opts.height = Math.max(240, Math.min(960, Math.round(opts.height || 640)));
   opts.webPreferences = childWebPreferences();
   return opts;
+}
+
+function applyChildOptions(options) {
+  const opts = buildChildOptions(options);
+  Object.keys(opts).forEach((k) => {
+    options[k] = opts[k];
+  });
+  return options;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1094,9 +1518,26 @@ function guardNavigation(event, navUrl, kind) {
   return true;
 }
 
-function applySecurity() {
-  const ses = session.defaultSession;
-  const countedPermissions = new Set();
+// 所有会话（默认 + 每个工作台的独立分区）都要挂同一套安全策略。
+// 只挂默认会话的话，工作台里的页面会绕过下载拦截和权限白名单。
+const securedSessions = new Set();
+const countedPermissions = new Set();
+
+function secureSession(ses) {
+  if (!ses || securedSessions.has(ses)) return;
+  securedSessions.add(ses);
+
+  try {
+    ses.setUserAgent(CHROME_UA);
+  } catch (err) {
+    /* 老版本可能不支持 */
+  }
+  try {
+    registerRuffleProtocol(ses);
+    registerBackgroundProtocol(ses);
+  } catch (err) {
+    /* 协议已注册过就算了 */
+  }
 
   // 权限：除全屏和「干净粘贴」外一律拒绝，摄像头/麦克风/定位/通知/外部程序全部禁止
   ses.setPermissionRequestHandler((_wc, permission, callback) => {
@@ -1111,6 +1552,19 @@ function applySecurity() {
 
   // Ruffle 用 fetch 取 SWF 字节；游戏站的 SWF 通常挂在别的域名且不带 CORS 头，
   // 浏览器会直接拒绝读取。这里只给 .swf 响应补上允许跨域，其它请求一律不动。
+  // 探测模式还在这里做第三层网络信号捕获：.swf 请求或 SWF Content-Type。
+  ses.webRequest.onBeforeRequest((details, callback) => {
+    if (
+      flashProbeActive() &&
+      details &&
+      /^https?:/i.test(details.url || '') &&
+      /\.swf(?:[?#]|$)/i.test(details.url || '')
+    ) {
+      noteNetworkFlash(details, 'net-swf');
+    }
+    callback({});
+  });
+
   ses.webRequest.onHeadersReceived((details, callback) => {
     if (process.env.FLASH_LITE_FRAME_DEBUG && /GreenGame|\.swf/i.test(details.url || '')) {
       console.log('REQ ' + details.resourceType + ' ' + details.statusCode + ' ' + String(details.url).slice(0, 120));
@@ -1119,6 +1573,15 @@ function applySecurity() {
     if (/\.swf(\?|#|$)/i.test(details.url || '')) {
       const hasAcao = Object.keys(headers).some((k) => k.toLowerCase() === 'access-control-allow-origin');
       if (!hasAcao) headers['Access-Control-Allow-Origin'] = ['*'];
+    }
+    if (flashProbeActive()) {
+      let ct = '';
+      const key = Object.keys(headers).find((k) => k.toLowerCase() === 'content-type');
+      if (key) {
+        const v = headers[key];
+        ct = Array.isArray(v) ? v[0] : v;
+      }
+      if (FlashRules.isSwfContentType(ct)) noteNetworkFlash(details, 'net-mime');
     }
     callback({ responseHeaders: headers });
   });
@@ -1168,6 +1631,12 @@ function applySecurity() {
       notifySafety(state === 'completed' ? '已下载：' + path.basename(target) : '下载失败：' + name);
     });
   });
+}
+
+function applySecurity() {
+  secureSession(session.defaultSession);
+  // 工作台的独立分区是按需创建的，统一在会话建好时补上同一套策略
+  app.on('session-created', (ses) => secureSession(ses));
 
   // 证书错误：默认「信任但询问」。
   // 页游站大量用过期/自签证书，直接拒绝会导致登录、充值页全打不开；
@@ -1240,49 +1709,62 @@ function bytesToHuman(n) {
 }
 
 async function cacheSize() {
-  try {
-    return await session.defaultSession.getCacheSize();
-  } catch (err) {
-    return 0;
-  }
+  let total = 0;
+  await Promise.all(
+    Array.from(securedSessions).map(async (ses) => {
+      try {
+        total += await ses.getCacheSize();
+      } catch (err) {
+        /* 会话刚建好还没缓存 */
+      }
+    })
+  );
+  return total;
 }
 
 async function clearBrowserCache() {
-  const ses = session.defaultSession;
   const before = await cacheSize();
-  try {
-    await ses.clearCache();
-  } catch (err) {
-    /* ignore */
-  }
-  try {
-    await ses.clearStorageData({
-      storages: ['shadercache', 'serviceworkers', 'cachestorage', 'appcache']
-    });
-  } catch (err) {
-    /* 某些存储类型可能不存在 */
-  }
-  try {
-    await ses.clearHostResolverCache();
-  } catch (err) {
-    /* ignore */
-  }
+  await Promise.all(
+    Array.from(securedSessions).map(async (ses) => {
+      try {
+        await ses.clearCache();
+      } catch (err) {
+        /* ignore */
+      }
+      try {
+        // 新版 Chromium 已移除 appcache 存储类型，传了会整个调用被拒
+        const storages = ['shadercache', 'serviceworkers', 'cachestorage'];
+        if (kernel.isLegacyKernel) storages.push('appcache');
+        await ses.clearStorageData({ storages });
+      } catch (err) {
+        /* 某些存储类型可能不存在 */
+      }
+      try {
+        await ses.clearHostResolverCache();
+      } catch (err) {
+        /* ignore */
+      }
+    })
+  );
   const after = await cacheSize();
   return { before, after, freed: Math.max(before - after, 0) };
 }
 
 async function clearSiteData() {
-  const ses = session.defaultSession;
-  try {
-    await ses.clearStorageData();
-  } catch (err) {
-    /* ignore */
-  }
-  try {
-    await ses.clearAuthCache();
-  } catch (err) {
-    /* ignore */
-  }
+  await Promise.all(
+    Array.from(securedSessions).map(async (ses) => {
+      try {
+        await ses.clearStorageData();
+      } catch (err) {
+        /* ignore */
+      }
+      try {
+        await ses.clearAuthCache();
+      } catch (err) {
+        /* ignore */
+      }
+    })
+  );
   return true;
 }
 
@@ -1350,6 +1832,72 @@ function registerIpc() {
   // 各 frame 的 Flash 诊断（仅调试时会有消息）
   ipcMain.on('debug:frame', (_e, info) => {
     console.log('FRAME-INFO ' + JSON.stringify(info));
+  });
+
+  // 页面 preload（沙箱内不能读文件系统）按需取 Ruffle 源码
+  ipcMain.on('ruffle:source', (e) => {
+    try {
+      const wc = e.sender;
+      const type = wc && typeof wc.getType === 'function' ? wc.getType() : '';
+      e.returnValue = type === 'webview' || type === 'window' ? getRuffleSource() || '' : '';
+    } catch (err) {
+      e.returnValue = '';
+    }
+  });
+
+  // 只给界面（宿主窗口）用：所有敏感 IPC 统一只认它
+  const fromUi = (e) => win && !win.isDestroyed() && e.sender === win.webContents;
+
+  // 页面预加载探针发现的 Flash 元素；只接受 webview 页面进程，界面/弹窗不能伪造
+  ipcMain.on('flash:detected', (e, payload) => {
+    const sender = e.sender;
+    if (!sender) return;
+    let type = '';
+    try {
+      type = typeof sender.getType === 'function' ? sender.getType() : '';
+    } catch (err) {
+      type = '';
+    }
+    if (type !== 'webview') return;
+    if (!flashProbeActive()) return;
+    flashDetected(sender, Object.assign({}, payload || {}, { kind: 'dom' }));
+  });
+
+  /* ---------- Flash 兼容站点记忆 ---------- */
+
+  ipcMain.handle('flashHosts:list', (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return { ok: true, hosts: flashHosts ? flashHosts.list() : [] };
+  });
+
+  ipcMain.handle('flashHosts:set', (e, payload) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    if (!flashHosts) return { ok: false, error: 'unavailable' };
+    const req = payload || {};
+    const host = FlashRules.normalizeHost(req.host);
+    const mode = req.mode === 'legacy' || req.mode === 'ignore' ? req.mode : '';
+    if (!host || !mode) return { ok: false, error: 'bad-arg' };
+    // 高敏站点禁止写入 legacy 记忆（防降级）；ignore 无害，可以记
+    if (mode === 'legacy' && FlashRules.isHighSensitivityHost(host)) {
+      return { ok: false, error: 'sensitive' };
+    }
+    const entry = flashHosts.set(host, mode, 'user');
+    if (!entry) return { ok: false, error: 'rejected' };
+    return { ok: true, host: entry.host, hosts: flashHosts.list() };
+  });
+
+  ipcMain.handle('flashHosts:remove', (e, host) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    if (!flashHosts) return { ok: false, error: 'unavailable' };
+    flashHosts.remove(host);
+    return { ok: true, hosts: flashHosts.list() };
+  });
+
+  ipcMain.handle('flashHosts:clear', (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    if (!flashHosts) return { ok: false, error: 'unavailable' };
+    flashHosts.clear();
+    return { ok: true, hosts: [] };
   });
 
   // 找到目标视图：优先用界面指定的 webContents，退回到当前激活的标签页
@@ -1476,6 +2024,242 @@ function registerIpc() {
     return { ok: true, speed: speedFactor };
   });
 
+  /* ---------- 留影卡片图片库 ---------- */
+
+  ipcMain.handle('fxcards:get', (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return fxCards.catalog();
+  });
+
+  ipcMain.handle('fxcards:active', (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return fxCards.active();
+  });
+
+  ipcMain.handle('fxcards:set-enabled', (e, ids) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return fxCards.setEnabled(ids);
+  });
+
+  ipcMain.handle('fxcards:reset', (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return fxCards.reset();
+  });
+
+  ipcMain.handle('fxcards:remove', (e, id) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return fxCards.removeUpload(id);
+  });
+
+  // 选图 + 压缩 + 复制到 userData。走系统文件对话框，网页那边碰不到这个入口。
+  ipcMain.handle('fxcards:import', async (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    const picked = await dialog.showOpenDialog(win, {
+      title: '选择留影卡片图片',
+      buttonLabel: '添加',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'] }]
+    });
+    if (picked.canceled || !picked.filePaths.length) return { ok: false, error: 'canceled' };
+    const res = fxCards.importFiles(picked.filePaths);
+    if (!res.ok) return res;
+    return Object.assign({}, fxCards.catalog(), { added: res.added, skipped: res.skipped });
+  });
+
+  /* ---------- 起始页自定义背景（图片 / 动态图 / 视频） ---------- */
+
+  ipcMain.handle('backgrounds:get', (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return bgStore.catalog();
+  });
+
+  ipcMain.handle('backgrounds:active', (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return bgStore.active();
+  });
+
+  ipcMain.handle('backgrounds:set-enabled', (e, id) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return bgStore.setEnabled(id);
+  });
+
+  ipcMain.handle('backgrounds:remove', (e, id) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return bgStore.remove(id);
+  });
+
+  ipcMain.handle('backgrounds:reset', (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return bgStore.reset();
+  });
+
+  ipcMain.handle('backgrounds:import', async (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    const picked = await dialog.showOpenDialog(win, {
+      title: '选择起始页背景',
+      buttonLabel: '添加',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: '图片与视频', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'mp4', 'webm', 'ogv', 'ogg', 'm4v'] },
+        { name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'] },
+        { name: '视频', extensions: ['mp4', 'webm', 'ogv', 'ogg', 'm4v'] }
+      ]
+    });
+    if (picked.canceled || !picked.filePaths.length) return { ok: false, error: 'canceled' };
+    return bgStore.importFiles(picked.filePaths);
+  });
+
+  /* ---------- 原子工作台 ---------- */
+
+  // 工作台结构由界面持有，主进程只负责落盘；读写都只认宿主界面。
+  ipcMain.handle('ws:load', (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return { ok: true, doc: wsStore.read() };
+  });
+
+  ipcMain.handle('ws:save', (e, doc) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    try {
+      return { ok: true, doc: wsStore.save(doc) };
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+  });
+
+  // 删工作台时把它的分区数据（cookie / 缓存 / 登录态）一起清掉
+  ipcMain.handle('ws:clear-partition', async (e, wsId) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    const id = String(wsId == null ? '' : wsId);
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return { ok: false, error: 'bad-id' };
+    try {
+      const ses = session.fromPartition('persist:ws-' + id);
+      await ses.clearStorageData();
+      await ses.clearCache();
+      try {
+        await ses.clearAuthCache();
+      } catch (err) {
+        /* 老版本可能没有 */
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+  });
+
+  /* ---------- 内存占用 ---------- */
+
+  // 整包内存：主进程 + GPU + 各渲染进程的 workingSet 之和（和任务管理器里的数字对得上）。
+  // 同时把每个 webview 标签页对应进程的内存单独挑出来，给「标签悬停」用（学 Edge）。
+  ipcMain.handle('mem:get', () => {
+    const os = require('os');
+    let metrics = [];
+    try {
+      metrics = app.getAppMetrics();
+    } catch (err) {
+      metrics = [];
+    }
+
+    const byPid = new Map();
+    let totalKb = 0;
+    const groupKb = {};
+    const groupCount = {};
+    // 界面窗口本身也是 Tab 类型渲染进程，要单列出来，不然「页面」会比明细总和多出一大截
+    let uiPid = 0;
+    try {
+      if (win && !win.isDestroyed()) uiPid = win.webContents.getOSProcessId();
+    } catch (err) {
+      uiPid = 0;
+    }
+    metrics.forEach((m) => {
+      const kb = (m.memory && m.memory.workingSetSize) || 0;
+      totalKb += kb;
+      let key = memGroupKey(m.type);
+      if (key === 'tab' && m.pid && m.pid === uiPid) key = 'ui';
+      groupKb[key] = (groupKb[key] || 0) + kb;
+      groupCount[key] = (groupCount[key] || 0) + 1;
+      if (!m.pid) return;
+      if (!byPid.has(m.pid)) byPid.set(m.pid, Math.round(kb / 1024));
+    });
+    // 大的排前面，用户一眼看出谁在吃内存
+    const groups = MEM_GROUPS.map((g) => ({
+      key: g.key,
+      label: g.label,
+      mb: Math.round((groupKb[g.key] || 0) / 1024),
+      count: groupCount[g.key] || 0
+    }))
+      .filter((g) => g.count > 0)
+      .sort((a, b) => b.mb - a.mb);
+
+    const tabs = [];
+    webContents.getAllWebContents().forEach((wc) => {
+      if (wc.isDestroyed() || wc.getType() !== 'webview') return;
+      let pid = 0;
+      try {
+        pid = wc.getOSProcessId();
+      } catch (err) {
+        pid = 0;
+      }
+      tabs.push({
+        id: wc.id,
+        pid,
+        mb: byPid.get(pid) || 0,
+        title: String(wc.getTitle() || '').slice(0, 90),
+        url: String(wc.getURL() || '').slice(0, 200),
+        audible: typeof wc.isCurrentlyAudible === 'function' ? !!wc.isCurrentlyAudible() : false,
+        muted: typeof wc.isAudioMuted === 'function' ? !!wc.isAudioMuted() : false
+      });
+    });
+    tabs.sort((a, b) => b.mb - a.mb);
+
+    const totalMB = Math.round(totalKb / 1024);
+    const systemTotalMB = Math.round(os.totalmem() / (1024 * 1024));
+    const systemFreeMB = Math.round(os.freemem() / (1024 * 1024));
+
+    return {
+      ok: true,
+      totalMB,
+      processCount: metrics.length,
+      warnMB: MEM_WARN_MB,
+      high: totalMB >= MEM_WARN_MB,
+      groups,
+      tabMB: Math.round((groupKb.tab || 0) / 1024),
+      tabs,
+      systemTotalMB,
+      systemFreeMB,
+      // 占整机内存的比例，用来在提示里说清楚"这点占用量其实还好"
+      systemPercent: systemTotalMB ? Math.round((totalMB / systemTotalMB) * 1000) / 10 : 0
+    };
+  });
+
+  // 内存压力自动清理：总占用超过警告线（900MB）时，把隐藏 webview 的 HTTP 缓存释放掉。
+  // 只清缓存，不动页面状态，安全；可见标签页一律不碰。每 60s 查一次。
+  setInterval(() => {
+    let totalKb = 0;
+    try {
+      app.getAppMetrics().forEach((m) => {
+        totalKb += (m.memory && m.memory.workingSetSize) || 0;
+      });
+    } catch (err) {
+      return;
+    }
+    if (totalKb / 1024 < MEM_WARN_MB) return;
+    webContents.getAllWebContents().forEach((wc) => {
+      if (wc.isDestroyed() || wc.getType() !== 'webview') return;
+      let visible = true;
+      try {
+        visible = wc.isVisible();
+      } catch (err) {
+        visible = true;
+      }
+      if (visible) return;
+      try {
+        wc.session.clearCache().catch(() => {});
+      } catch (err) {
+        /* 忽略 */
+      }
+    });
+  }, 60000);
+
   ipcMain.on('view:navigate', (_e, input, id) => {
     const norm = normalizeNavigation(input);
     if (!norm) return;
@@ -1526,16 +2310,47 @@ function registerIpc() {
 
   /* ---------------------------- 设置 ---------------------------- */
 
-  ipcMain.handle('settings:get', () => ({
-    values: settings.all(),
-    downloadDir: downloadDir(),
-    settingsFile: settings.file
-  }));
+  ipcMain.handle('settings:get', (e) => {
+    if (!fromUi(e)) return null;
+    const values = settings.all();
+    if (kernel.isWindowsLegacyOnly()) values.kernelMode = 'legacy';
+    return {
+      values,
+      downloadDir: downloadDir(),
+      settingsFile: settings.file
+    };
+  });
 
-  ipcMain.handle('settings:set', (_e, patch) => {
-    const values = settings.set(patch);
+  ipcMain.handle('settings:set', (e, patch) => {
+    if (!fromUi(e)) return settings.all();
+    let safePatch = patch;
+    // Win7 / 8 / 8.1 锁定旧版内核：拒绝通过设置改内核模式
+    if (patch && kernel.isWindowsLegacyOnly()) {
+      safePatch = Object.assign({}, patch);
+      delete safePatch.kernelMode;
+    }
+    const values = settings.set(safePatch);
     if (win && !win.isDestroyed()) win.webContents.send('settings:changed', values);
     return values;
+  });
+
+  /* ---------- 双内核热切换 ---------- */
+
+  ipcMain.handle('kernel:restore', (e) => {
+    if (!fromUi(e)) return null;
+    return HANDOFF_SESSION || null;
+  });
+
+  ipcMain.handle('kernel:restart', (e, payload) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    const req = payload && typeof payload === 'object' ? payload : {};
+    const target = KernelRoute.normalizeKernel(req.target);
+    if (!target) return { ok: false, error: 'bad-target' };
+    if (kernel.isWindowsLegacyOnly() && target !== 'legacy') return { ok: false, error: 'os-locked' };
+    if (kernel.actualKernel() === target) return { ok: true, noop: true };
+    if (process.argv.includes('--self-test')) return { ok: false, error: 'selftest' };
+    if (kernelSwitching) return { ok: true, switching: true };
+    return performKernelSwitch(target, req, { reason: 'user' });
   });
 
   ipcMain.handle('cache:info', async () => {
@@ -1562,24 +2377,50 @@ function registerIpc() {
     return { ok };
   });
 
-  ipcMain.handle('app:info', () => ({
-    engine: USE_REAL_FLASH ? 'Flash（PPAPI 真插件）' : 'Ruffle',
-    engineVersion: USE_REAL_FLASH ? RUNTIME_FLASH.version : ruffleVersion(),
-    engineFile: USE_REAL_FLASH ? RUNTIME_FLASH.file : null,
-    flashReady: USE_REAL_FLASH ? true : !!getRuffleSource(),
-    chrome: process.versions.chrome,
-    electron: process.versions.electron,
-    userData: app.getPath('userData'),
-    dataPortable: DATA_INFO.portable,
-    dataMigrated: DATA_INFO.migrated,
-    historyFile: store ? store.file : null,
-    historyCount: store ? store.entries.length : 0,
-    settingsFile: settings ? settings.file : null,
-    downloadDir: downloadDir()
-  }));
+  ipcMain.handle('app:info', () => {
+    const pfMode = pageFlashMode();
+    const osLegacyOnly = kernel.isWindowsLegacyOnly();
+    const kernelMode = osLegacyOnly ? 'legacy' : settings ? settings.get('kernelMode') || 'legacy' : 'legacy';
+    const layout = runtimeLayout();
+    return {
+      engine:
+        pfMode === 'ppapi'
+          ? 'Flash（PPAPI 真插件）'
+          : pfMode === 'probe'
+            ? 'Flash 检测模式'
+            : 'Ruffle',
+      engineVersion: pfMode === 'ppapi' ? RUNTIME_FLASH.version : ruffleVersion(),
+      engineFile: pfMode === 'ppapi' ? RUNTIME_FLASH.file : null,
+      flashReady: pfMode === 'ppapi' ? true : !!getRuffleSource(),
+      chrome: process.versions.chrome,
+      electron: process.versions.electron,
+      node: process.versions.node,
+      kernelMode,
+      actualKernel: kernel.actualKernel(),
+      isLegacyKernel: kernel.isLegacyKernel,
+      supportsPPAPI: kernel.supportsPPAPI,
+      osLegacyOnly,
+      pageFlashMode: pfMode,
+      flashDetectedCount,
+      hasLegacyRuntime: !!layout.legacy,
+      hasModernRuntime: !!layout.modern,
+      handoffRestored: !!HANDOFF_SESSION,
+      userData: DATA_INFO.dir,
+      commonDir: DATA_INFO.commonDir,
+      profileDir: DATA_INFO.profileDir,
+      dataPortable: DATA_INFO.portable,
+      dataMigrated: DATA_INFO.migrated,
+      profileMigrated: DATA_INFO.profileMigrated,
+      historyFile: store ? store.file : null,
+      historyCount: store ? store.entries.length : 0,
+      settingsFile: settings ? settings.file : null,
+      downloadDir: downloadDir(),
+      selfTest: process.argv.includes('--self-test')
+    };
+  });
 
   ipcMain.handle('app:open-data-dir', async () => {
-    const dir = app.getPath('userData');
+    const dir = DATA_INFO.dir;
     try {
       fs.mkdirSync(dir, { recursive: true });
     } catch (err) {
@@ -1611,11 +2452,217 @@ function registerIpc() {
 /* ------------------------------------------------------------------ */
 
 // 启动时直接打开的网址：环境变量优先，其次是命令行参数
-function startupUrl() {
+function rawStartupUrl() {
   const fromEnv = process.env.FLASH_LITE_START_URL;
   if (fromEnv) return fromEnv;
   const hit = process.argv.slice(1).find((a) => /^(https?|file):\/\//i.test(String(a)));
   return hit || null;
+}
+
+// 热切换接力已经带着标签页过来了，就不再按启动参数重复打开网址
+function startupUrl() {
+  if (HANDOFF_SESSION) return null;
+  return rawStartupUrl();
+}
+
+function handoffArgFrom(argv) {
+  const list = argv || process.argv;
+  for (let i = 0; i < list.length; i += 1) {
+    const a = String(list[i] || '');
+    if (a.indexOf('--handoff=') === 0) return a.slice('--handoff='.length);
+  }
+  return '';
+}
+
+function forceKernelArgFrom(argv) {
+  const list = argv || process.argv;
+  for (let i = 0; i < list.length; i += 1) {
+    const a = String(list[i] || '');
+    if (a.indexOf('--force-kernel=') === 0) return KernelRoute.normalizeKernel(a.slice('--force-kernel='.length));
+  }
+  return '';
+}
+
+function handoffFilePath() {
+  return path.join(DATA_INFO.commonDir, 'handoff.json');
+}
+
+function runtimeLayout() {
+  return RuntimeLayout.resolveRuntimeLayout({
+    packaged: app.isPackaged,
+    platform: process.platform,
+    execPath: process.execPath,
+    devRoot: path.resolve(__dirname, '..')
+  });
+}
+
+function cleanKernelEnv() {
+  const env = Object.assign({}, process.env);
+  delete env.ELECTRON_RUN_AS_NODE;
+  delete env.NODE_OPTIONS;
+  delete env.FLASH_LITE_START_URL;
+  return env;
+}
+
+function spawnKernelRuntime(layout, targetKernel, token, options) {
+  const opts = options || {};
+  const rt = layout && layout[targetKernel];
+  if (!rt || !rt.exe) return { ok: false, error: 'runtime-missing' };
+  if (path.resolve(rt.exe).toLowerCase() === path.resolve(process.execPath).toLowerCase()) {
+    return { ok: false, error: 'same-runtime' };
+  }
+  const args = (rt.argsPrefix || []).concat(['--handoff=' + token]);
+  let child;
+  try {
+    child = spawn(rt.exe, args, {
+      detached: true,
+      stdio: 'ignore',
+      shell: false,
+      env: cleanKernelEnv(),
+      cwd: layout.root
+    });
+  } catch (err) {
+    return { ok: false, error: 'spawn-failed' };
+  }
+  if (!child) return { ok: false, error: 'spawn-failed' };
+  // 事件必须有人接，否则 spawn 失败会变成未捕获异常
+  child.on('error', () => {});
+  if (!opts.keepHandle) {
+    try {
+      child.unref();
+    } catch (err) {
+      /* ignore */
+    }
+  }
+  return { ok: true, child };
+}
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch (err) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      /* 没有 SharedArrayBuffer 时只能忙等 */
+    }
+  }
+}
+
+/**
+ * 写 handoff.json → 拉起目标运行时 → 释放锁并退出当前进程。
+ * @returns {{ ok: boolean, switching?: boolean, noop?: boolean, target?: string, error?: string }}
+ */
+function performKernelSwitch(targetKernel, payload, opts) {
+  const target = KernelRoute.normalizeKernel(targetKernel);
+  if (!target) return { ok: false, error: 'bad-target' };
+  if (kernel.isWindowsLegacyOnly() && target !== 'legacy') return { ok: false, error: 'os-locked' };
+  const actual = kernel.actualKernel();
+  if (!KernelRoute.shouldSwitchRuntime(actual, target)) return { ok: true, noop: true };
+  if (kernelSwitching) return { ok: true, switching: true };
+
+  const layout = runtimeLayout();
+  if (!layout[target]) return { ok: false, error: 'runtime-missing' };
+
+  const req = payload && typeof payload === 'object' ? payload : {};
+  const token = Handoff.newToken();
+  const windowInfo =
+    win && !win.isDestroyed()
+      ? { maximized: win.isMaximized(), bounds: win.getBounds() }
+      : null;
+  const doc = Handoff.buildDoc(
+    {
+      targetKernel: target,
+      reason: (opts && opts.reason) || 'user',
+      triggerUrl: req.triggerUrl || '',
+      window: windowInfo,
+      wsMode: !!req.wsMode,
+      ws: req.ws || null,
+      tabs: Array.isArray(req.tabs) ? req.tabs : []
+    },
+    { token, allowLocalFile: isLocalFileAllowed }
+  );
+  if (!doc) return { ok: false, error: 'bad-payload' };
+
+  if (store && typeof store.flush === 'function') store.flush();
+  const file = handoffFilePath();
+  if (!Handoff.write(file, doc)) return { ok: false, error: 'write-failed' };
+
+  const portableShell = !!(app.isPackaged && process.env.PORTABLE_EXECUTABLE_DIR);
+  const spawned = spawnKernelRuntime(layout, target, token, { keepHandle: portableShell });
+  if (!spawned.ok) {
+    try {
+      fs.unlinkSync(file);
+    } catch (err) {
+      /* ignore */
+    }
+    return { ok: false, error: spawned.error || 'spawn-failed' };
+  }
+
+  kernelSwitching = true;
+  if (portableShell) {
+    switchingGuardian = true;
+    const child = spawned.child;
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      setTimeout(() => app.exit(0), 50);
+    };
+    if (child && typeof child.once === 'function') {
+      child.once('exit', finish);
+      child.once('error', finish);
+    }
+    try {
+      app.releaseSingleInstanceLock();
+    } catch (err) {
+      /* ignore */
+    }
+    if (win && !win.isDestroyed()) {
+      try {
+        win.close();
+      } catch (err) {
+        /* ignore */
+      }
+    }
+    return { ok: true, switching: true, target };
+  }
+
+  setTimeout(() => {
+    try {
+      app.releaseSingleInstanceLock();
+    } catch (err) {
+      /* ignore */
+    }
+    app.exit(0);
+  }, 80);
+  return { ok: true, switching: true, target };
+}
+
+/**
+ * 启动路由：Win7/8 强制兼容版；其余按设置决定（legacy 兼容版默认 / modern 现代版）。
+ * 已有 handoff 接力或自测时不参与路由，避免测试进程把自己切走。
+ */
+function maybeRouteStartupKernel() {
+  if (process.argv.includes('--self-test') || HANDOFF_SESSION) return false;
+  const actual = kernel.actualKernel();
+  const osLegacyOnly = kernel.isWindowsLegacyOnly();
+  const mode = settings ? settings.get('kernelMode') || 'legacy' : 'legacy';
+  const su = rawStartupUrl();
+  const target = KernelRoute.decideStartupKernel({
+    osLegacyOnly,
+    forceKernel: forceKernelArgFrom(process.argv),
+    mode
+  });
+  if (!KernelRoute.shouldSwitchRuntime(actual, target)) return false;
+  const layout = runtimeLayout();
+  if (!layout[target]) return false;
+  const tabs = su ? [{ url: su, title: '', muted: false, active: true }] : [];
+  const res = performKernelSwitch(
+    target,
+    { triggerUrl: su || '', tabs, wsMode: false, ws: null },
+    { reason: 'startup' }
+  );
+  return !!(res && res.ok);
 }
 
 // 开发期调试：打开指定网址 → 等页面稳定 → 截图 + 打印页面诊断（打包版不启用）
@@ -1861,31 +2908,87 @@ async function runDevCapture(targetUrl) {
   setTimeout(() => app.exit(0), 300);
 }
 
-const gotLock = app.requestSingleInstanceLock();
+// 单实例锁建在公共数据目录上，两套内核共用一把锁；拿到锁后再把 Chromium userData 切回各自 Profile
+app.setPath('userData', DATA_INFO.commonDir);
+const handoffToken = handoffArgFrom(process.argv);
+
+function acquireInstanceLock() {
+  if (app.requestSingleInstanceLock()) return true;
+  if (!handoffToken || !Handoff.TOKEN_RE.test(handoffToken)) return false;
+  for (let i = 0; i < 6; i += 1) {
+    sleepSync(150);
+    if (app.requestSingleInstanceLock()) return true;
+  }
+  return false;
+}
+
+const gotLock = acquireInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (win) {
-      if (win.isMinimized()) win.restore();
-      win.focus();
-    }
+  app.setPath('userData', DATA_INFO.profileDir);
+  app.on('second-instance', (_event, argv) => {
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.focus();
+    const list = Array.isArray(argv) ? argv : process.argv;
+    const navUrl = list.find((a) => {
+      const s = String(a || '');
+      return /^(https?:\/\/|file:\/\/)/i.test(s) && isLocalFileAllowed(s);
+    });
+    if (navUrl && win.webContents) win.webContents.send('ui:open-tab', String(navUrl));
   });
 
   app.whenReady().then(() => {
     Menu.setApplicationMenu(null);
-    session.defaultSession.setUserAgent(CHROME_UA);
-    settings = new SettingsStore(path.join(app.getPath('userData'), 'settings.json'));
-    registerRuffleProtocol();
+    if (handoffToken && Handoff.TOKEN_RE.test(handoffToken)) {
+      const consumed = Handoff.consume(handoffFilePath(), {
+        token: handoffToken,
+        expectedKernel: kernel.actualKernel(),
+        allowLocalFile: isLocalFileAllowed
+      });
+      if (consumed.ok) HANDOFF_SESSION = consumed.doc;
+    }
+    // 业务数据全部放公共目录；Chromium Profile 单独在 DATA_INFO.profileDir
+    const commonDir = DATA_INFO.dir;
+    settings = new SettingsStore(path.join(commonDir, 'settings.json'));
+    // Win7 / 8 / 8.1 自动锁定兼容版：把历史遗留的 modern / hybrid 落盘值改成 legacy
+    if (kernel.isWindowsLegacyOnly() && settings.get('kernelMode') !== 'legacy') {
+      try {
+        settings.set({ kernelMode: 'legacy' });
+      } catch (err) {
+        /* 只读目录下保持内存强制即可 */
+      }
+    }
+    // 安全策略和 ruffle://、ggbg:// 协议都在 secureSession 里按会话挂载
     applySecurity();
-    store = new HistoryStore(path.join(app.getPath('userData'), 'history.json'));
-    quickStore = new JsonStore(path.join(app.getPath('userData'), 'quicklinks.json'), []);
-    prefs = new JsonStore(path.join(app.getPath('userData'), 'prefs.json'), { speed: 1, speedWarned: false });
+    store = new HistoryStore(path.join(commonDir, 'history.json'));
+    quickStore = new JsonStore(path.join(commonDir, 'quicklinks.json'), []);
+    prefs = new JsonStore(path.join(commonDir, 'prefs.json'), { speed: 1, speedWarned: false });
+    fxCards = new FxCardStore({
+      builtinDir: resolveResourceDir('fx-cards'),
+      userDir: path.join(commonDir, 'fx-cards'),
+      file: path.join(commonDir, 'fx-cards.json')
+    });
+    // 自测会反复导入/删除背景文件，单独放一个目录，绝不碰用户自己的背景收藏
+    const selftestBg = process.argv.includes('--self-test');
+    bgStore = new BackgroundStore({
+      userDir: path.join(commonDir, selftestBg ? 'selftest-backgrounds' : 'backgrounds'),
+      file: path.join(commonDir, selftestBg ? 'selftest-backgrounds.json' : 'backgrounds.json')
+    });
+    // 工作台结构同理：自测用独立文件，不覆盖用户自己的工作台
+    wsStore = new WorkspaceStore({
+      file: path.join(commonDir, selftestBg ? 'selftest-workspaces.json' : 'workspaces.json')
+    });
+    flashHosts = new FlashHostStore({
+      file: path.join(commonDir, selftestBg ? 'selftest-flash-hosts.json' : 'flash-hosts.json')
+    });
     passwords = new PasswordStore(
-      path.join(app.getPath('userData'), 'passwords.json'),
-      path.join(app.getPath('userData'), 'passwords.key')
+      path.join(commonDir, 'passwords.json'),
+      path.join(commonDir, 'passwords.key')
     );
     speedFactor = Number(prefs.get().speed) || 1;
+    if (maybeRouteStartupKernel()) return;
     registerIpc();
     createWindow();
 
@@ -1903,6 +3006,16 @@ if (!gotLock) {
             getView: () => viewWC,
             getStore: () => store,
             getSettings: () => settings,
+            getFxCards: () => fxCards,
+            getBackgrounds: () => bgStore,
+            getWorkspaces: () => wsStore,
+            isSessionSecured: (partition) => {
+              try {
+                return securedSessions.has(session.fromPartition(String(partition || '')));
+              } catch (err) {
+                return false;
+              }
+            },
             downloadDir,
             toggleDevTools: () => toggleViewDevTools(),
             stepZoom: (dir) => stepViewZoom(dir),
@@ -1920,7 +3033,23 @@ if (!gotLock) {
               version: USE_REAL_FLASH ? RUNTIME_FLASH.version : ruffleVersion(),
               file: USE_REAL_FLASH ? RUNTIME_FLASH.file : path.join(RUFFLE_DIR, 'ruffle.js')
             }),
-            demoDir
+            demoDir,
+            getCommonDir: () => DATA_INFO.commonDir,
+            getProfileDir: () => DATA_INFO.profileDir,
+            getFlashHosts: () => flashHosts,
+            flashRules: FlashRules,
+            setFlashProbeMode: (on) => {
+              if (kernel.isLegacyKernel) return pageFlashMode();
+              flashProbeOverride = !!on;
+              return pageFlashMode();
+            },
+            getPageFlashMode: () => pageFlashMode(),
+            resetFlashDetection: () => {
+              flashDetectedCount = 0;
+              flashTabs.clear();
+              currentFlashPrompt = null;
+            },
+            getFlashDetectedCount: () => flashDetectedCount
           })
           .catch((err) => {
             console.error('selftest failed:', err && err.stack ? err.stack : err);
@@ -1933,17 +3062,21 @@ if (!gotLock) {
     }
   });
 
-  // 退出时按设置清除缓存
+  // 退出前把延迟写盘的历史落一下，否则最后几秒的记录会丢
   app.on('before-quit', () => {
-    // 历史是延迟写盘的，退出前必须落一下，否则最后几秒的记录会丢
     if (store && typeof store.flush === 'function') store.flush();
     if (!settings || !settings.get('clearCacheOnExit')) return;
-    try {
-      session.defaultSession.clearCache();
-    } catch (err) {
-      /* ignore */
-    }
+    Array.from(securedSessions).forEach((ses) => {
+      try {
+        ses.clearCache();
+      } catch (err) {
+        /* ignore */
+      }
+    });
   });
 
-  app.on('window-all-closed', () => app.quit());
+  app.on('window-all-closed', () => {
+    if (switchingGuardian) return;
+    app.quit();
+  });
 }

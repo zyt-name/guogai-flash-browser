@@ -10,13 +10,18 @@
  */
 
 const { webFrame, ipcRenderer } = require('electron');
-const fs = require('fs');
-const path = require('path');
 
+// 沙箱化 preload 不能 require fs/path：这里只记一个「本页面允许加载 Ruffle」的标记，
+// 真正出现 Flash 元素时才向主进程同步取源码（没 Flash 的页面零传输）。
 const ARG_PREFIX = '--flash-lite-ruffle=';
-const dirArg = (process.argv || []).find((a) => typeof a === 'string' && a.indexOf(ARG_PREFIX) === 0);
-const RUFFLE_DIR = dirArg ? dirArg.slice(ARG_PREFIX.length) : '';
-const DEBUG = !!process.env.FLASH_LITE_FRAME_DEBUG;
+const ruffleArg = (process.argv || []).find((a) => typeof a === 'string' && a.indexOf(ARG_PREFIX) === 0);
+const RUFFLE_ENABLED = !!ruffleArg;
+// 探测模式：只伪装 + 监听 DOM，发现 Flash 元素就上报主进程弹提示条，绝不注入 Ruffle
+const MODE_PREFIX = '--flash-lite-mode=';
+const modeArg = (process.argv || []).find((a) => typeof a === 'string' && a.indexOf(MODE_PREFIX) === 0);
+const PROBE_ONLY = !!modeArg && modeArg.slice(MODE_PREFIX.length) === 'probe-only';
+const WATCH_ENABLED = RUFFLE_ENABLED || PROBE_ONLY;
+const DEBUG = !!(typeof process !== 'undefined' && process.env && process.env.FLASH_LITE_FRAME_DEBUG);
 
 /* ---------------------------- 轻量脚本内容 ---------------------------- */
 
@@ -184,6 +189,8 @@ function rufflePrelude() {
   cfg.publicPath = 'ruffle://assets/';
   cfg.polyfills = true;
   cfg.favorFlash = false;
+  // 新版内核的 wgpu-webgl 在 Ruffle 0.8 里会触发 tessellator panic，画布直接空白
+  cfg.preferredRenderer = 'canvas';
   window.RufflePlayer.config = cfg;
 }
 
@@ -193,12 +200,17 @@ let engineCode = null;
 
 function getEngineCode() {
   if (engineCode !== null) return engineCode;
+  if (!RUFFLE_ENABLED) {
+    engineCode = '';
+    return engineCode;
+  }
   try {
-    const file = path.join(RUFFLE_DIR, 'ruffle.js');
-    engineCode =
-      '(' + rufflePrelude.toString() + ')();\n' +
-      fs.readFileSync(file, 'utf8') +
-      '\nwindow.__flashLiteEngineLoaded = true;';
+    const source = ipcRenderer.sendSync('ruffle:source');
+    engineCode = source
+      ? '(' + rufflePrelude.toString() + ')();\n' +
+        source +
+        '\nwindow.__flashLiteEngineLoaded = true;'
+      : '';
   } catch (err) {
     engineCode = '';
   }
@@ -208,12 +220,21 @@ function getEngineCode() {
 let injected = false;
 
 function needsEngine() {
-  return !injected && !!getEngineCode();
+  return !injected && WATCH_ENABLED;
 }
 
 function injectEngine() {
   if (!needsEngine()) return;
   injected = true;
+  if (PROBE_ONLY) {
+    try {
+      ipcRenderer.send('flash:detected', { url: location.href, kind: 'dom' });
+    } catch (err) {
+      /* ignore */
+    }
+    if (DEBUG) ipcRenderer.send('debug:frame', { url: location.href, main: window === window.top, engine: 'probe-dom' });
+    return;
+  }
   webFrame.executeJavaScript(getEngineCode(), false).catch(function () {});
   if (DEBUG) ipcRenderer.send('debug:frame', { url: location.href, main: window === window.top, engine: 'injected' });
 }
@@ -486,7 +507,7 @@ startPasswordHelper();
 // 却要在每个 frame 里挂一个 document 全量 MutationObserver——页游站子帧多、
 // DOM 又一直在变（聊天框、排行榜、广告位），白白吃掉一批回调。
 // 所以先问一句「有没有引擎」，没有就不看了。
-if (getEngineCode()) startWatching();
+if (WATCH_ENABLED) startWatching();
 
 if (DEBUG) {
   setTimeout(function () {
@@ -494,7 +515,8 @@ if (DEBUG) {
       ipcRenderer.send('debug:frame', {
         url: location.href,
         main: window === window.top,
-        engine: !!getEngineCode() && injected,
+        engine: WATCH_ENABLED && injected,
+        probeOnly: PROBE_ONLY,
         embeds: document.querySelectorAll('embed, object').length,
         players: document.querySelectorAll('ruffle-player, ruffle-object, ruffle-embed').length,
         canvases: document.querySelectorAll('canvas').length,

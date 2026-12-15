@@ -17,12 +17,20 @@ const DEFAULTS = {
   trustAllCerts: true,
   // 退出时自动清除缓存
   clearCacheOnExit: false,
-  // 起始页粒子效果：field = 力场胶囊（antigravity 那种），links = 点线网络，none = 不显示
-  startFx: 'field',
+  // 内核模式：legacy = 兼容版（默认，旧版 Electron 11.5.0 + 真 PPAPI Flash），
+  // modern = 现代版（新版 Electron + 内置 Ruffle 兜底，不加载真 PPAPI Flash）
+  kernelMode: 'legacy',
+  // 起始页粒子效果：field = 力场胶囊（antigravity 那种），links = 点线网络，
+  // cards = 鼠标滑动留影卡片，dino = 简笔画小恐龙闯关，none = 不显示（互斥，只能开一个）
+  startFx: 'dino',
   // 起始页是否显示快捷方式；关闭后 logo / 标题 / 搜索栏在页面正中
   showQuicklinks: true,
   // 主题：light = 白色，dark = 黑色，system = 跟随系统
   theme: 'light',
+  // 工作台卡片缩略图的刷新间隔（毫秒，字符串）：越小越接近实时，越大越省 CPU
+  wsPreviewInterval: '500',
+  // 默认背景和粒子效果只能开一个；打开后允许叠加，代价是更吃 CPU/GPU、画面更乱
+  bgAllowBoth: false,
   stats: {
     blockedDownloads: 0,
     blockedNavigations: 0,
@@ -36,13 +44,16 @@ const BOOL_KEYS = [
   'blockLocalFile',
   'trustAllCerts',
   'clearCacheOnExit',
-  'showQuicklinks'
+  'showQuicklinks',
+  'bgAllowBoth'
 ];
 
 // 枚举型设置：只认白名单里的值，写别的当没写
 const ENUM_KEYS = {
-  startFx: ['field', 'links', 'none'],
-  theme: ['light', 'dark', 'system']
+  kernelMode: ['legacy', 'modern'],
+  startFx: ['field', 'links', 'cards', 'dino', 'none'],
+  theme: ['light', 'dark', 'system'],
+  wsPreviewInterval: ['500', '1000', '2000', '4000', '8000']
 };
 
 function clone(obj) {
