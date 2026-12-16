@@ -1,8 +1,8 @@
 {
   "name": "guogai-browser",
   "productName": "锅盖浏览器",
-  "version": "1.0.0",
-  "description": "锅盖浏览器：只输网址不搜索的极简 Chromium 浏览器，内置 Ruffle Flash 引擎、历史记录与下载/隐私安全防护",
+  "version": "1.1.0",
+  "description": "锅盖浏览器：专为 4399 等 Flash 页游做的桌面浏览器，支持兼容版（真实 PPAPI Flash）与现代版（Electron 45 新内核 + Ruffle）双运行时，纯净无广告",
   "main": "src/main.js",
   "author": "llq",
   "license": "MIT",

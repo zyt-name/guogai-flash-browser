@@ -69,6 +69,7 @@ const qsKernelDesc = $('qsKernelDesc');
 const qsKernelWarn = $('qsKernelWarn');
 const qsKernelMore = $('qsKernelMore');
 const qsOpenFull2 = $('qsOpenFull2');
+const qsBrandOpen = $('qsBrandOpen');
 
 // 整页设置：左侧分类 + 右侧内容 + 搜索
 const settingsPage = $('settingsPage');
@@ -101,7 +102,20 @@ const aboutBlocked = $('aboutBlocked');
 const aboutData = $('aboutData');
 const aboutDataPath = $('aboutDataPath');
 const aboutDataMode = $('aboutDataMode');
+const aboutBrand = $('aboutBrand');
 const btnOpenData = $('btnOpenData');
+
+// 自定义浏览器名称与图标
+const brandLogoImg = $('brandLogoImg');
+const brandTitle = $('brandTitle');
+const brandNameInput = $('brandNameInput');
+const brandNameSave = $('brandNameSave');
+const brandNameReset = $('brandNameReset');
+const brandLogoDesc = $('brandLogoDesc');
+const brandLogoPreview = $('brandLogoPreview');
+const brandLogoUpload = $('brandLogoUpload');
+const brandLogoReset = $('brandLogoReset');
+const brandShortcutSync = $('brandShortcutSync');
 
 // 设置里的内核与 Flash 兼容区域
 const setKernelMode = $('setKernelMode');
@@ -173,6 +187,7 @@ let settingsPageOpen = false;
 let settingsCat = 'appearance';
 let toastTimer = null;
 let flashInfo = null;
+let brandState = { custom: false, dataUrl: '' };
 let settingsValues = {
   downloadsEnabled: false,
   blockLocalFile: true,
@@ -183,6 +198,7 @@ let settingsValues = {
   theme: 'light',
   wsPreviewInterval: '500',
   bgAllowBoth: false,
+  brandName: '锅盖浏览器',
   stats: { blockedDownloads: 0, blockedNavigations: 0, blockedPermissions: 0 }
 };
 
@@ -233,6 +249,58 @@ function isBlankUrl(url) {
   return !url || url === 'about:blank';
 }
 
+/* --------------------------- 品牌（名称 / 图标） --------------------------- */
+
+function brandName() {
+  const raw =
+    settingsValues && typeof settingsValues.brandName === 'string' ? settingsValues.brandName.trim() : '';
+  return raw || '锅盖浏览器';
+}
+
+function brandLogoSrc() {
+  return brandState.custom && brandState.dataUrl ? brandState.dataUrl : 'logo.png';
+}
+
+function syncDocumentTitle() {
+  const name = brandName();
+  const tab = activeTab();
+  document.title = !tab || tab.title === '新标签页' ? name : `${tab.title} - ${name}`;
+}
+
+function applyBrandNameUi() {
+  const name = brandName();
+  if (brandTitle) brandTitle.textContent = name;
+  if (brandLogoImg) brandLogoImg.alt = name;
+  if (brandNameInput && document.activeElement !== brandNameInput) brandNameInput.value = name;
+  if (aboutBrand) aboutBrand.textContent = name;
+  syncDocumentTitle();
+}
+
+function applyBrandUi() {
+  const src = brandLogoSrc();
+  const custom = !!(brandState.custom && brandState.dataUrl);
+  if (brandLogoImg) {
+    if (brandLogoImg.getAttribute('src') !== src) brandLogoImg.src = src;
+    brandLogoImg.classList.toggle('brand-logo-custom', custom);
+  }
+  if (brandLogoPreview) {
+    if (brandLogoPreview.getAttribute('src') !== src) brandLogoPreview.src = src;
+    brandLogoPreview.classList.toggle('custom', custom);
+  }
+  if (brandLogoDesc) {
+    brandLogoDesc.textContent = custom
+      ? '当前使用自定义图标（已同步到起始页、标签页、工作台占位与窗口/任务栏图标）。正在运行的 exe 文件图标本身无法在运行时改写，需要重新打包才能替换。'
+      : '当前使用默认图标。上传后同步到起始页、空白标签页图标、工作台占位和窗口/任务栏图标；还可以写入桌面/开始菜单快捷方式。正在运行的 exe 文件图标本身无法在运行时改写，需要重新打包才能替换。';
+  }
+  tabs.forEach((tab) => {
+    if (!tab.favicon) setTabFavicon(tab, '');
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('.ws-shot-logo'), (img) => {
+    img.src = src;
+  });
+  applyBrandNameUi();
+}
+
 /* ------------------------------ 标签页 ------------------------------ */
 
 function activeTab() {
@@ -256,7 +324,7 @@ function setTabLabel(tab, title) {
   if (el) el.textContent = tab.title;
   if (tab.id === activeId) {
     tabTitleMirror.textContent = tab.title;
-    document.title = tab.title === '新标签页' ? '锅盖浏览器' : `${tab.title} - 锅盖浏览器`;
+    syncDocumentTitle();
   }
   wsNoteTab(tab);
 }
@@ -266,7 +334,8 @@ function setTabFavicon(tab, url) {
   const box = tab.tabEl.querySelector('.tab-favicon');
   if (!box) return;
   if (!url) {
-    box.innerHTML = '<img src="logo.png" alt="" />';
+    box.innerHTML = '<img alt="" />';
+    if (box.firstChild) box.firstChild.src = brandLogoSrc();
     return;
   }
   const img = new Image();
@@ -398,12 +467,14 @@ function createTab(url, options) {
   tabEl.className = 'tab';
   tabEl.dataset.id = String(id);
   tabEl.innerHTML =
-    '<span class="tab-favicon"><img src="logo.png" alt="" /></span>' +
+    '<span class="tab-favicon"><img alt="" /></span>' +
     '<span class="tab-title">新标签页</span>' +
     '<span class="tab-spinner"></span>' +
     '<button class="tab-sound"></button>' +
     '<button class="tab-close" title="关闭标签页">' +
     '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>';
+  const favImg = tabEl.querySelector('.tab-favicon img');
+  if (favImg) favImg.src = brandLogoSrc();
   tabstrip.appendChild(tabEl);
 
   const tabWs = opts.wsId ? wsFind(opts.wsId) : null;
@@ -1189,6 +1260,7 @@ function syncSwitches(values) {
   if (setBgBoth) setBgBoth.checked = !!values.bgAllowBoth;
   applyQuicklinks(showQuick);
   applyTheme(values.theme || 'light');
+  applyBrandNameUi();
 
   const mode = normStartFx(values.startFx);
   if (window.__startFxState && typeof applyStartFxMode === 'function') {
@@ -1288,6 +1360,7 @@ async function refreshAbout() {
   }
   aboutDataPath.textContent = flashInfo.userData || '—';
   aboutDataPath.title = flashInfo.userData || '';
+  if (aboutBrand) aboutBrand.textContent = brandName();
   aboutDataMode.classList.toggle('hidden', !flashInfo.dataPortable);
   syncKernelButtons(flashInfo.kernelMode || 'legacy');
   updateKernelWarnings();
@@ -4770,6 +4843,195 @@ async function chooseTheme(pref) {
 
 window.__setTheme = (pref) => applyTheme(pref);
 
+/* ------------------------------ 自定义名称与图标 ------------------------------ */
+
+async function loadBrand() {
+  try {
+    const info = await api.brand.get();
+    brandState = {
+      custom: !!(info && info.custom),
+      dataUrl: (info && info.dataUrl) || ''
+    };
+  } catch (err) {
+    brandState = { custom: false, dataUrl: '' };
+  }
+  applyBrandUi();
+}
+
+function normalizeLogoDataUrl(dataUrl) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) {
+          resolve('');
+          return;
+        }
+        const size = 512;
+        const pad = 16;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        ctx.clearRect(0, 0, size, size);
+        const box = size - pad * 2;
+        const scale = Math.min(box / w, box / h);
+        const dw = Math.max(1, Math.round(w * scale));
+        const dh = Math.max(1, Math.round(h * scale));
+        const dx = Math.round((size - dw) / 2);
+        const dy = Math.round((size - dh) / 2);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, dx, dy, dw, dh);
+        resolve(canvas.toDataURL('image/png'));
+      } catch (err) {
+        resolve('');
+      }
+    };
+    img.onerror = () => resolve('');
+    img.src = dataUrl;
+  });
+}
+
+async function chooseBrandLogo() {
+  let picked;
+  try {
+    picked = await api.brand.chooseLogo();
+  } catch (err) {
+    toast('选择图片失败：' + err.message);
+    return;
+  }
+  if (!picked || !picked.ok) {
+    if (picked && picked.error === 'toobig') toast('图片太大了，请选择 8MB 以内的图片');
+    else if (picked && picked.error && picked.error !== 'canceled') toast('无法读取这张图片');
+    return;
+  }
+  const png = await normalizeLogoDataUrl(picked.dataUrl);
+  if (!png) {
+    toast('无法读取这张图片');
+    return;
+  }
+  try {
+    const res = await api.brand.saveLogo(png);
+    if (!res || !res.ok) {
+      toast('图标保存失败');
+      return;
+    }
+    brandState = { custom: !!res.custom, dataUrl: res.dataUrl || '' };
+    applyBrandUi();
+    toast('已更新浏览器图标');
+  } catch (err) {
+    toast('图标保存失败：' + err.message);
+  }
+}
+
+async function resetBrandLogo() {
+  try {
+    const res = await api.brand.resetLogo();
+    if (!res || !res.ok) {
+      toast('恢复默认图标失败');
+      return;
+    }
+    brandState = { custom: !!res.custom, dataUrl: res.dataUrl || '' };
+    applyBrandUi();
+    toast('已恢复默认图标');
+  } catch (err) {
+    toast('恢复默认图标失败：' + err.message);
+  }
+}
+
+async function saveBrandName() {
+  if (!brandNameInput) return;
+  try {
+    const values = await api.settings.set({ brandName: brandNameInput.value });
+    syncSwitches(values);
+    brandNameInput.value = brandName();
+    toast('浏览器名称已更新');
+  } catch (err) {
+    toast('名称保存失败：' + err.message);
+  }
+}
+
+async function resetBrandName() {
+  if (brandNameInput) brandNameInput.value = '锅盖浏览器';
+  try {
+    const values = await api.settings.set({ brandName: '锅盖浏览器' });
+    syncSwitches(values);
+    if (brandNameInput) brandNameInput.value = brandName();
+    toast('已恢复默认名称');
+  } catch (err) {
+    toast('名称保存失败：' + err.message);
+  }
+}
+
+async function syncBrandShortcuts() {
+  if (brandShortcutSync) brandShortcutSync.disabled = true;
+  try {
+    const res = await api.brand.syncShortcuts();
+    if (!res || !res.ok) {
+      if (res && res.error === 'unsupported') toast('只有 Windows 支持同步快捷方式图标');
+      else toast('同步快捷方式图标失败');
+      return;
+    }
+    if (res.updated && res.updated.length) toast('已更新 ' + res.updated.length + ' 个快捷方式图标');
+    else toast('没有找到指向本浏览器的桌面/开始菜单快捷方式');
+  } catch (err) {
+    toast('同步快捷方式图标失败：' + err.message);
+  } finally {
+    if (brandShortcutSync) brandShortcutSync.disabled = false;
+  }
+}
+
+if (qsBrandOpen) qsBrandOpen.addEventListener('click', () => openSettingsPage({ cat: 'appearance' }));
+if (brandLogoUpload) brandLogoUpload.addEventListener('click', chooseBrandLogo);
+if (brandLogoReset) brandLogoReset.addEventListener('click', resetBrandLogo);
+if (brandShortcutSync) brandShortcutSync.addEventListener('click', syncBrandShortcuts);
+if (brandNameSave) brandNameSave.addEventListener('click', saveBrandName);
+if (brandNameReset) brandNameReset.addEventListener('click', resetBrandName);
+if (brandNameInput) {
+  brandNameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveBrandName();
+    }
+  });
+}
+if (api.onBrandChanged) {
+  api.onBrandChanged((info) => {
+    brandState = {
+      custom: !!(info && info.custom),
+      dataUrl: (info && info.dataUrl) || ''
+    };
+    applyBrandUi();
+  });
+}
+
+window.__brandState = () => ({
+  name: brandName(),
+  custom: !!(brandState.custom && brandState.dataUrl),
+  logoSrc: brandLogoSrc() === 'logo.png' ? 'logo.png' : 'custom',
+  documentTitle: document.title,
+  startTitle: brandTitle ? brandTitle.textContent : '',
+  startLogoCustom: !!(brandLogoImg && brandLogoImg.classList.contains('brand-logo-custom')),
+  inputValue: brandNameInput ? brandNameInput.value : '',
+  previewCustom: !!(brandLogoPreview && brandLogoPreview.classList.contains('custom')),
+  desc: brandLogoDesc ? brandLogoDesc.textContent : ''
+});
+
+// 自测用：走和「选择文件」完全相同的压缩 + 保存 + 界面同步链路
+window.__brandApplyLogo = async (dataUrl) => {
+  const png = await normalizeLogoDataUrl(dataUrl);
+  if (!png) return { ok: false, error: 'decode' };
+  const res = await api.brand.saveLogo(png);
+  if (res && res.ok) {
+    brandState = { custom: !!res.custom, dataUrl: res.dataUrl || '' };
+    applyBrandUi();
+  }
+  return res;
+};
+
 // 跟随系统：系统换主题时立刻跟上（Electron 的 prefers-color-scheme 就是系统的）
 if (window.matchMedia) {
   const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -6834,7 +7096,7 @@ function wsIsAudible(ws, gids) {
 function wsLogoImg() {
   const img = new Image();
   img.className = 'ws-shot-logo';
-  img.src = 'logo.png';
+  img.src = brandLogoSrc();
   img.alt = '';
   return img;
 }
@@ -7565,9 +7827,12 @@ try {
     flashInfo = await api.app.info();
     const res = await api.settings.get();
     syncSwitches(res.values);
+    if (api.brand && typeof api.brand.get === 'function') await loadBrand();
+    else applyBrandUi();
     settingsLoaded = true;
   } catch (err) {
     syncSwitches(settingsValues);
+    applyBrandUi();
   }
 
   // 工作台列表 + 上次是否开着（关着就是默认的经典布局）

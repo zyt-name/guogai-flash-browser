@@ -26,6 +26,14 @@ contextBridge.exposeInMainWorld('browserAPI', {
     set: (patch) => ipcRenderer.invoke('settings:set', patch)
   },
 
+  brand: {
+    get: () => ipcRenderer.invoke('brand:get'),
+    chooseLogo: () => ipcRenderer.invoke('brand:choose-logo'),
+    saveLogo: (dataUrl) => ipcRenderer.invoke('brand:save-logo', dataUrl),
+    resetLogo: () => ipcRenderer.invoke('brand:reset-logo'),
+    syncShortcuts: () => ipcRenderer.invoke('brand:sync-shortcuts')
+  },
+
   kernel: {
     restart: (payload) => ipcRenderer.invoke('kernel:restart', payload),
     restore: () => ipcRenderer.invoke('kernel:restore')
@@ -125,6 +133,7 @@ contextBridge.exposeInMainWorld('browserAPI', {
   onPrevTab: (cb) => ipcRenderer.on('ui:prev-tab', () => cb()),
   onSelectTab: (cb) => ipcRenderer.on('ui:select-tab', (_e, index) => cb(index)),
   onSettingsChanged: (cb) => ipcRenderer.on('settings:changed', (_e, values) => cb(values)),
+  onBrandChanged: (cb) => ipcRenderer.on('brand:changed', (_e, info) => cb(info)),
   onEscape: (cb) => ipcRenderer.on('ui:escape', () => cb()),
   onToast: (cb) => ipcRenderer.on('ui:toast', (_e, text) => cb(text)),
   onPwdOffer: (cb) => ipcRenderer.on('pwd:offer', (_e, item) => cb(item)),

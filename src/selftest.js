@@ -1,6 +1,6 @@
 'use strict';
 
-const { app } = require('electron');
+const { app, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
@@ -4070,6 +4070,222 @@ async function run(ctl) {
           hoBlockedOk === true,
         JSON.stringify({ hoInfo: hoInfo && { k: hoInfo.actualKernel, l: hoInfo.hasLegacyRuntime, m: hoInfo.hasModernRuntime }, hoBadTarget, hoSame, hoBlocked })
       );
+    }
+
+    /* ---------- 48. 自定义浏览器名称 / 图标 ---------- */
+    {
+      const SettingsMod = require('./settings');
+      const BrandStoreMod = require('./brand');
+      const brandStore = ctl.getBrand();
+      const originalBrandName = ctl.getSettings().get('brandName') || '锅盖浏览器';
+      const jstr = (v) => JSON.stringify(v);
+      try {
+        const cleanCases = {
+          trim: SettingsMod.sanitizeBrandName('  我的 浏览器  '),
+          empty: SettingsMod.sanitizeBrandName('   '),
+          badType: SettingsMod.sanitizeBrandName(123),
+          ctrl: SettingsMod.sanitizeBrandName('A\u0000B\nC'),
+          max24: Array.from(SettingsMod.sanitizeBrandName('一二三四五六七八九十'.repeat(4))).length
+        };
+        const tmpBrandSettings = path.join(OUT_DIR, 'brand-settings-test.json');
+        try { fs.unlinkSync(tmpBrandSettings); } catch (err) { /* ignore */ }
+        const brandSettings = new SettingsMod(tmpBrandSettings);
+        brandSettings.set({ brandName: '  测试名  ' });
+        const brandPersisted = new SettingsMod(tmpBrandSettings).get('brandName');
+        try { fs.unlinkSync(tmpBrandSettings); } catch (err) { /* ignore */ }
+        record(
+          '品牌名称清洗：去首尾空白/控制符、空值回默认、最多 24 字，可持久化',
+          cleanCases.trim === '我的 浏览器' &&
+            cleanCases.empty === '锅盖浏览器' &&
+            cleanCases.badType === '锅盖浏览器' &&
+            cleanCases.ctrl === 'A B C' &&
+            cleanCases.max24 === 24 &&
+            brandPersisted === '测试名',
+          JSON.stringify(Object.assign({}, cleanCases, { brandPersisted }))
+        );
+
+        const brandNewName = '锅盖测试浏览器';
+        await js('window.browserAPI.settings.set({brandName:' + jstr(brandNewName) + '})');
+        await waitFor('brand name ui', () => js('window.__brandState().name === ' + jstr(brandNewName)), 8000);
+        const brandNameState = await js('window.__brandState()');
+        const brandAbout = await js('document.getElementById("aboutBrand").textContent');
+        const brandMaxLen = await js('document.getElementById("brandNameInput").maxLength');
+        record(
+          '自定义名称同步：起始页标题、关于页、输入框与窗口标题',
+          brandNameState.name === brandNewName &&
+            brandNameState.startTitle === brandNewName &&
+            brandNameState.inputValue === brandNewName &&
+            brandNameState.documentTitle === brandNewName &&
+            brandAbout === brandNewName &&
+            brandMaxLen === 24,
+          JSON.stringify({ brandNameState, brandAbout, brandMaxLen })
+        );
+
+        const brandUrl = 'http://127.0.0.1:' + port + '/a.html';
+        await js(
+          '(function(){var i=document.getElementById("addressInput");i.focus();i.value=' +
+            jstr(brandUrl) +
+            ';i.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}));return true;})()'
+        );
+        await waitFor('brand page loaded', () => {
+          const curView = ctl.getView();
+          return !!curView && !curView.isDestroyed() && /\/a\.html$/.test(curView.getURL());
+        }, 20000);
+        const brandTabSuffix = '测试页 A - ' + brandNewName;
+        await waitFor('brand tab title suffix', () => js('document.title === ' + jstr(brandTabSuffix)), 10000);
+        const brandTabDocTitle = await js('document.title');
+        record(
+          '自定义名称同步：标签页标题后缀跟随品牌名',
+          brandTabDocTitle === brandTabSuffix,
+          brandTabDocTitle
+        );
+        await js('document.getElementById("btnHome").click(); true');
+        await waitFor('brand home', () => js('!document.getElementById("startPage").classList.contains("hidden")'), 10000);
+
+        // 上传图标：先确认非法 data URL 被拒，再保存一张 16x16 红图
+        brandStore.reset();
+        await js('window.browserAPI.brand.resetLogo()');
+        await waitFor('brand reset pre-save', () => js('window.__brandState().custom === false'), 5000);
+        const badLogo = await js(
+          'window.browserAPI.brand.saveLogo("data:text/plain;base64,aGVsbG8=")'
+        );
+        const redPng =
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAl0lEQVR4nO3QMREAIAzAwMqpfz14ARk/kOH3XObs3p+NDtAaoAO0BugArQE6QGuADtAaoAO0BugArQE6QGuADtAaoAO0BugArQE6QGuADtAaoAO0BugArQE6QGuADtAaoAO0BugArQE6QGuADtAaoAO0BugArQE6QGuADtAaoAO0BugArQE6QHtG7LH/UgR9aQAAAABJRU5ErkJggg==';
+        const savedLogo = await js('window.__brandApplyLogo(' + jstr(redPng) + ')');
+        const customPngOk = fs.existsSync(brandStore.customFile) && fs.statSync(brandStore.customFile).size > 0;
+        let icoOk = false;
+        let icoCount = 0;
+        if (fs.existsSync(brandStore.customIco)) {
+          const icoBuf = fs.readFileSync(brandStore.customIco);
+          icoCount = icoBuf.readUInt16LE(4);
+          icoOk = icoBuf.readUInt16LE(0) === 0 && icoBuf.readUInt16LE(2) === 1 && icoCount >= 6;
+        }
+        record(
+          '自定义图标落盘：非法格式被拒、合法 PNG 保存并生成多尺寸 ICO',
+          badLogo && badLogo.ok === false && badLogo.error === 'format' &&
+            savedLogo && savedLogo.ok === true && savedLogo.custom === true &&
+            typeof savedLogo.dataUrl === 'string' && savedLogo.dataUrl.indexOf('data:image/png;base64,') === 0 &&
+            customPngOk && icoOk,
+          JSON.stringify({ badLogo, savedOk: savedLogo && savedLogo.ok, icoCount, customPngOk, icoOk })
+        );
+
+        await waitFor('brand logo ui', () => js('window.__brandState().custom === true && window.__brandState().startLogoCustom === true && window.__brandState().previewCustom === true'), 8000);
+        const brandLogoState = await js('window.__brandState()');
+        const brandLogoSync = await js(
+          '(function(){var active=document.querySelector(".tab.active .tab-favicon img");' +
+            'var logos=document.querySelectorAll(".ws-shot-logo");var allWs=true;' +
+            'for(var i=0;i<logos.length;i++){if((logos[i].getAttribute("src")||"").indexOf("data:image/png")!==0)allWs=false;}' +
+            'return {start:(document.getElementById("brandLogoImg").getAttribute("src")||"").slice(0,22),' +
+            'activeTab:active?(active.getAttribute("src")||"").slice(0,22):"",' +
+            'preview:(document.getElementById("brandLogoPreview").getAttribute("src")||"").slice(0,22),' +
+            'wsCount:logos.length,wsOk:allWs};})()'
+        );
+        const brandIconImg = brandStore.iconImage();
+        const brandIconSize = brandIconImg.getSize();
+        record(
+          '自定义图标同步：起始页、标签栏图标、设置预览、工作台占位与窗口图标',
+          brandLogoState.custom === true &&
+            brandLogoState.logoSrc === 'custom' &&
+            brandLogoState.startLogoCustom === true &&
+            brandLogoState.previewCustom === true &&
+            brandLogoState.desc.indexOf('自定义图标') >= 0 &&
+            brandLogoSync.start === 'data:image/png;base64,' &&
+            brandLogoSync.activeTab === 'data:image/png;base64,' &&
+            brandLogoSync.preview === 'data:image/png;base64,' &&
+            brandLogoSync.wsOk === true &&
+            !brandIconImg.isEmpty() &&
+            brandIconSize.width >= 64 &&
+            brandIconSize.height >= 64,
+          JSON.stringify({ brandLogoState: { custom: brandLogoState.custom, logoSrc: brandLogoState.logoSrc }, brandLogoSync, icon: brandIconSize })
+        );
+
+        const syncBlocked = await js('window.browserAPI.brand.syncShortcuts()');
+        record(
+          '自测环境禁止真正改写用户快捷方式',
+          syncBlocked && syncBlocked.ok === false && syncBlocked.error === 'selftest',
+          JSON.stringify(syncBlocked)
+        );
+
+        if (process.platform === 'win32' && typeof shell.readShortcutLink === 'function') {
+          const lnkDir = path.join(OUT_DIR, 'brand-lnk-test');
+          try { fs.rmdirSync(lnkDir, { recursive: true }); } catch (err) { /* ignore */ }
+          fs.mkdirSync(lnkDir, { recursive: true });
+          const appLnk = path.join(lnkDir, '锅盖浏览器.lnk');
+          const otherLnk = path.join(lnkDir, 'notepad.lnk');
+          const mk1 = shell.writeShortcutLink(appLnk, 'create', {
+            target: process.execPath,
+            args: '--self-test-brand',
+            cwd: path.dirname(process.execPath),
+            description: 'brand test'
+          });
+          const mk2 = shell.writeShortcutLink(otherLnk, 'create', {
+            target: 'C:\\Windows\\System32\\notepad.exe',
+            args: ''
+          });
+          const curIco = brandStore.currentIconPath();
+          const upd = BrandStoreMod.updateShortcutIcons([lnkDir], curIco, [process.execPath]);
+          const infoApp = shell.readShortcutLink(appLnk);
+          const infoOther = shell.readShortcutLink(otherLnk);
+          const updPaths = (upd.updated || []).map((u) => path.basename(u.file));
+          record(
+            '快捷方式图标同步：只更新指向本程序的 .lnk，保留目标与参数，其它快捷方式不动',
+            mk1 === true && mk2 === true &&
+              upd && upd.ok === true &&
+              updPaths.length === 1 && updPaths[0] === path.basename(appLnk) &&
+              !!infoApp.icon &&
+              path.resolve(infoApp.icon).toLowerCase() === path.resolve(curIco).toLowerCase() &&
+              !!infoApp.args && infoApp.args.indexOf('--self-test-brand') >= 0 &&
+              path.resolve(infoApp.target).toLowerCase() === path.resolve(process.execPath).toLowerCase() &&
+              infoOther.target.toLowerCase() === 'c:\\windows\\system32\\notepad.exe' &&
+              (infoOther.icon || '').toLowerCase().indexOf('custom-logo') < 0,
+            JSON.stringify({ upd, appIcon: infoApp.icon, appArgs: infoApp.args, otherIcon: infoOther.icon })
+          );
+          try { fs.rmdirSync(lnkDir, { recursive: true }); } catch (err) { /* ignore */ }
+        }
+
+        const resetLogoRes = await js('window.browserAPI.brand.resetLogo()');
+        await waitFor(
+          'brand reset logo ui',
+          () => js('window.__brandState().custom === false && window.__brandState().startLogoCustom === false && window.__brandState().previewCustom === false && window.__brandState().logoSrc === "logo.png"'),
+          8000
+        );
+        const resetLogoDom = await js(
+          '(function(){var active=document.querySelector(".tab.active .tab-favicon img");' +
+            'return {logo:document.getElementById("brandLogoImg").getAttribute("src")||"",activeTab:active?(active.getAttribute("src")||""):""};})()'
+        );
+        const brandFilesGone = !fs.existsSync(brandStore.customFile) && !fs.existsSync(brandStore.customIco);
+        record(
+          '恢复默认图标：删除自定义文件，起始页/标签栏/预览回到内置 logo',
+          resetLogoRes && resetLogoRes.ok === true && resetLogoRes.custom === false &&
+            brandFilesGone && resetLogoDom.logo === 'logo.png' && resetLogoDom.activeTab === 'logo.png',
+          JSON.stringify({ resetOk: resetLogoRes && resetLogoRes.ok, brandFilesGone, resetLogoDom })
+        );
+
+        await js('window.browserAPI.settings.set({brandName:"锅盖浏览器"})');
+        await waitFor('brand default name', () => js('window.__brandState().name === "锅盖浏览器"'), 8000);
+        const brandResetNameState = await js('window.__brandState()');
+        const brandResetAbout = await js('document.getElementById("aboutBrand").textContent');
+        record(
+          '恢复默认名称：起始页/关于页/窗口标题回到「锅盖浏览器」',
+          brandResetNameState.name === '锅盖浏览器' &&
+            brandResetNameState.startTitle === '锅盖浏览器' &&
+            brandResetNameState.documentTitle === '锅盖浏览器' &&
+            brandResetAbout === '锅盖浏览器',
+          JSON.stringify(Object.assign({}, brandResetNameState, { about: brandResetAbout }))
+        );
+      } finally {
+        try {
+          await js('window.browserAPI.settings.set({brandName:' + jstr(originalBrandName) + '})');
+        } catch (err) { /* ignore */ }
+        try {
+          if (ctl.getSettings().get('brandName') !== originalBrandName) {
+            ctl.getSettings().set({ brandName: originalBrandName });
+          }
+        } catch (err) { /* ignore */ }
+        try {
+          brandStore.reset();
+        } catch (err) { /* ignore */ }
+      }
     }
 
   } catch (err) {

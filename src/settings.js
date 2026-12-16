@@ -29,6 +29,8 @@ const DEFAULTS = {
   theme: 'light',
   // 工作台卡片缩略图的刷新间隔（毫秒，字符串）：越小越接近实时，越大越省 CPU
   wsPreviewInterval: '500',
+  // 界面显示的浏览器名称（起始页标题 / 窗口标题后缀 / 标签标题后缀）；空值回落默认名
+  brandName: '锅盖浏览器',
   // 默认背景和粒子效果只能开一个；打开后允许叠加，代价是更吃 CPU/GPU、画面更乱
   bgAllowBoth: false,
   stats: {
@@ -56,6 +58,18 @@ const ENUM_KEYS = {
   wsPreviewInterval: ['500', '1000', '2000', '4000', '8000']
 };
 
+// 字符串型设置：去控制字符与首尾空白，限制长度，空值回落默认值
+const STRING_KEYS = {
+  brandName: { def: '锅盖浏览器', max: 24 }
+};
+
+function sanitizeString(raw, rule) {
+  if (typeof raw !== 'string') return rule.def;
+  let s = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  s = Array.from(s).slice(0, rule.max).join('');
+  return s || rule.def;
+}
+
 function clone(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
@@ -78,6 +92,9 @@ class SettingsStore {
         if (typeof raw[k] === 'string' && ENUM_KEYS[k].indexOf(raw[k]) >= 0) {
           this.values[k] = raw[k];
         }
+      });
+      Object.keys(STRING_KEYS).forEach((k) => {
+        if (typeof raw[k] === 'string') this.values[k] = sanitizeString(raw[k], STRING_KEYS[k]);
       });
       if (raw.stats && typeof raw.stats === 'object') {
         Object.keys(DEFAULTS.stats).forEach((k) => {
@@ -125,6 +142,14 @@ class SettingsStore {
         changed = true;
       }
     });
+    Object.keys(STRING_KEYS).forEach((k) => {
+      if (typeof patch[k] !== 'string') return;
+      const next = sanitizeString(patch[k], STRING_KEYS[k]);
+      if (this.values[k] !== next) {
+        this.values[k] = next;
+        changed = true;
+      }
+    });
     if (changed) this._save();
     return this.all();
   }
@@ -138,5 +163,7 @@ class SettingsStore {
 }
 
 SettingsStore.DEFAULTS = DEFAULTS;
+SettingsStore.STRING_KEYS = STRING_KEYS;
+SettingsStore.sanitizeBrandName = (raw) => sanitizeString(raw, STRING_KEYS.brandName);
 
 module.exports = SettingsStore;

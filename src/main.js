@@ -17,6 +17,7 @@ const FlashHostStore = require('./flash-hosts');
 const SettingsStore = require('./settings');
 const FxCardStore = require('./fx-cards');
 const BackgroundStore = require('./backgrounds');
+const BrandStore = require('./brand');
 const WorkspaceStore = require('./workspaces');
 const Handoff = require('./handoff');
 const RuntimeLayout = require('./runtime-layout');
@@ -594,6 +595,7 @@ let prefs = null;
 let passwords = null;
 let fxCards = null;
 let bgStore = null;
+let brandStore = null;
 let wsStore = null;
 let flashHosts = null;
 let speedFactor = 1;
@@ -782,6 +784,11 @@ function restoredWindowBounds() {
 }
 
 function createWindow() {
+  const appTitle = (settings && settings.get('brandName')) || '锅盖浏览器';
+  const appIcon =
+    brandStore && brandStore.hasCustom()
+      ? brandStore.iconPath()
+      : path.join(__dirname, 'ui', 'logo.png');
   const mainPrefs = {
     preload: path.join(__dirname, 'preload.js'),
     contextIsolation: true,
@@ -811,8 +818,8 @@ function createWindow() {
     frame: false,
     show: false,
     backgroundColor: '#ffffff',
-    title: '锅盖浏览器',
-    icon: path.join(__dirname, 'ui', 'logo.png'),
+    title: appTitle,
+    icon: appIcon,
     webPreferences: mainPrefs
   });
 
@@ -1848,6 +1855,21 @@ function registerIpc() {
   // 只给界面（宿主窗口）用：所有敏感 IPC 统一只认它
   const fromUi = (e) => win && !win.isDestroyed() && e.sender === win.webContents;
 
+  function applyBrandWindow() {
+    if (!win || win.isDestroyed() || !brandStore) return;
+    try {
+      const img = brandStore.iconImage();
+      if (img && !img.isEmpty()) win.setIcon(img);
+    } catch (err) {
+      /* 老版本 / 非 Windows 平台忽略 */
+    }
+  }
+
+  function sendBrandChanged() {
+    if (!win || win.isDestroyed() || !brandStore) return;
+    win.webContents.send('brand:changed', brandStore.info());
+  }
+
   // 页面预加载探针发现的 Flash 元素；只接受 webview 页面进程，界面/弹窗不能伪造
   ipcMain.on('flash:detected', (e, payload) => {
     const sender = e.sender;
@@ -2334,6 +2356,66 @@ function registerIpc() {
     return values;
   });
 
+  /* ---------- 自定义浏览器名称 / 图标 ---------- */
+
+  ipcMain.handle('brand:get', (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    return brandStore ? brandStore.info() : { ok: false, custom: false, dataUrl: '' };
+  });
+
+  // 选图：只把图片读成 data URL 交给界面，界面压成 512 PNG 后再调 brand:save-logo 落盘
+  ipcMain.handle('brand:choose-logo', async (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    const picked = await dialog.showOpenDialog(win, {
+      title: '选择浏览器图标',
+      buttonLabel: '选择',
+      properties: ['openFile'],
+      filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'] }]
+    });
+    if (picked.canceled || !picked.filePaths.length) return { ok: false, error: 'canceled' };
+    return BrandStore.imageFileToDataUrl(picked.filePaths[0]);
+  });
+
+  ipcMain.handle('brand:save-logo', (e, dataUrl) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    if (!brandStore) return { ok: false, error: 'unavailable' };
+    const res = brandStore.saveLogoDataUrl(dataUrl);
+    if (res && res.ok) {
+      applyBrandWindow();
+      sendBrandChanged();
+    }
+    return res;
+  });
+
+  ipcMain.handle('brand:reset-logo', async (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    if (!brandStore) return { ok: false, error: 'unavailable' };
+    const wasCustom = brandStore.hasCustom();
+    const res = brandStore.reset();
+    applyBrandWindow();
+    if (wasCustom && !process.argv.includes('--self-test')) {
+      try {
+        brandStore.syncShortcuts();
+      } catch (err) {
+        /* 快捷方式恢复失败不影响图标重置 */
+      }
+    }
+    sendBrandChanged();
+    return res;
+  });
+
+  ipcMain.handle('brand:sync-shortcuts', (e) => {
+    if (!fromUi(e)) return { ok: false, error: 'denied' };
+    if (!brandStore) return { ok: false, error: 'unavailable' };
+    // 自测绝不改写用户桌面/开始菜单里真实存在的快捷方式
+    if (process.argv.includes('--self-test')) return { ok: false, error: 'selftest' };
+    try {
+      return brandStore.syncShortcuts();
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+  });
+
   /* ---------- 双内核热切换 ---------- */
 
   ipcMain.handle('kernel:restore', (e) => {
@@ -2414,6 +2496,8 @@ function registerIpc() {
       historyFile: store ? store.file : null,
       historyCount: store ? store.entries.length : 0,
       settingsFile: settings ? settings.file : null,
+      brandName: (settings && settings.get('brandName')) || '锅盖浏览器',
+      customLogo: !!(brandStore && brandStore.hasCustom()),
       downloadDir: downloadDir(),
       selfTest: process.argv.includes('--self-test')
     };
@@ -2980,6 +3064,15 @@ if (!gotLock) {
     wsStore = new WorkspaceStore({
       file: path.join(commonDir, selftestBg ? 'selftest-workspaces.json' : 'workspaces.json')
     });
+    brandStore = new BrandStore({
+      dir: path.join(commonDir, selftestBg ? 'selftest-brand' : 'brand'),
+      defaultLogo: path.join(__dirname, 'ui', 'logo.png'),
+      // 现代版/兼容版热切换时 execPath 可能是内层运行时，快捷方式仍指向外层 exe
+      extraTargets: () => {
+        const layout = runtimeLayout();
+        return [layout.legacy && layout.legacy.exe, layout.modern && layout.modern.exe].filter(Boolean);
+      }
+    });
     flashHosts = new FlashHostStore({
       file: path.join(commonDir, selftestBg ? 'selftest-flash-hosts.json' : 'flash-hosts.json')
     });
@@ -3008,6 +3101,7 @@ if (!gotLock) {
             getSettings: () => settings,
             getFxCards: () => fxCards,
             getBackgrounds: () => bgStore,
+            getBrand: () => brandStore,
             getWorkspaces: () => wsStore,
             isSessionSecured: (partition) => {
               try {

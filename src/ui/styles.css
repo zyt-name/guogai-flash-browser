@@ -3144,6 +3144,48 @@ body.ws-on .progress { background: var(--toolbar); }
 }
 .sp-open:hover { background: #f1f3f4; }
 
+/* 自定义浏览器名称与图标 */
+.brand-row { flex-wrap: wrap; }
+.brand-row .sp-text { min-width: 200px; }
+.brand-name-edit,
+.brand-logo-edit {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.brand-input {
+  width: 180px;
+  height: 30px;
+  padding: 0 10px;
+  box-sizing: border-box;
+  border: 1px solid #dadce0;
+  border-radius: 7px;
+  background: #fff;
+  color: var(--text);
+  font-size: 12.5px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.brand-input:focus {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 1px var(--blue) inset;
+}
+.brand-input::placeholder { color: #9aa0a6; }
+.brand-logo-edit .sp-open { margin-left: 0; }
+.brand-logo-preview {
+  width: 44px;
+  height: 44px;
+  padding: 3px;
+  box-sizing: border-box;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  object-fit: contain;
+  display: block;
+}
+
 /* ---------------------- 快速设置浮层（点击齿轮） ---------------------- */
 .sp-all-btn {
   margin-left: auto;
@@ -3667,6 +3709,8 @@ body.theme-dark .start-bg::after { background: rgba(0, 0, 0, 0.42); }
 body.theme-dark .start-inner h1 { color: #f2f4f7; }
 /* logo 转成纯白：锅盖图案反相后还要压掉彩色，只剩白色剪影 */
 body.theme-dark .brand-logo img { filter: brightness(0) invert(1); opacity: 0.94; }
+/* 用户上传的彩色图标保持原色，不要被反相成白块 */
+body.theme-dark .brand-logo img.brand-logo-custom { filter: none; opacity: 1; }
 
 body.theme-dark .start-form input {
   background: #1f2126;
@@ -3809,6 +3853,13 @@ body.theme-dark .sp-badge { background: #1e3a2a; color: #8fd7a6; }
 body.theme-dark .sp-warn { background: #3a2f1b; color: #f0c46a; }
 body.theme-dark .sp-open { background: #2a2d32; border-color: #3d4046; color: var(--blue); }
 body.theme-dark .sp-open:hover { background: #34383e; }
+body.theme-dark .brand-input {
+  background: #202226;
+  border-color: #3a3d44;
+  color: var(--text);
+}
+body.theme-dark .brand-input::placeholder { color: #8b929b; }
+body.theme-dark .brand-logo-preview { background: #141518; border-color: #3a3d44; }
 
 /* ---------- 快速设置 / 整页设置（深色） ---------- */
 body.theme-dark .sp-all-btn:hover { background: var(--hover); }
